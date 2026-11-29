@@ -1566,5 +1566,12 @@
     "status": "in_progress",
     "file": "0242-plugins-actions.md",
     "assignee": "agent:plugins-actions"
+  },
+  {
+    "id": "0243",
+    "title": "Импорт гибрида Qwen3.5-4B",
+    "status": "in_progress",
+    "file": "0243-qwen35-hybrid-import.md",
+    "assignee": "agent:hybrid-import"
   }
 ]
