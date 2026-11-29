@@ -1549,7 +1549,7 @@
   {
     "id": "0239",
     "title": "Протокол действий (сервер)",
-    "status": "in_progress",
+    "status": "done",
     "file": "0239-action-protocol.md",
     "assignee": "agent:action-protocol"
   },

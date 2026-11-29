@@ -19,11 +19,21 @@ Qwen одновременно, с временем и скоростью. Скр
   RAM, диск, RSS процесса, ``VTM_THREADS``;
 * ``POST /api/chat`` — SSE-поток ``text/event-stream``. События:
   ``start`` (какая модель отвечает, первый токен холодный/тёплый),
-  ``delta`` (кусок текста), ``done`` (время, токены, TTFT/prefill/декод,
+  ``delta`` (кусок текста), ``image`` (иллюстрация сказки), ``action``
+  (намерение для устройства: музыка/запись сказки, ADR 0024),
+  ``done`` (время, токены, TTFT/prefill/декод,
   RSS-дельта, причина остановки, кэш префикса, ``cancelled``/``cancel_ms``),
   ``end`` (CPU-время запроса и
   снимок системы), ``error`` (человеческий текст). Терминальное событие —
   ``data: [DONE]``, как у ``eva/server.py``;
+* ``EVA_DEVICE_AUDIO`` (ADR 0024, задача 0239): ``0`` — сервер играет звук
+  сам и ``action`` не шлёт, ``1`` — плагины возвращают ``{"actions": [...]}``,
+  сервер отдаёт их устройству, которое исполняет и отчитывается
+  ``POST /api/action/result {"id","ok","detail"}``; результат доступен в
+  ``GET /api/action/<id>`` (последние 64). Устройство сообщает, что играет,
+  через ``POST /api/audio/state {"playing":[...]}`` — ``GET /api/audio/active``
+  объединяет это с состоянием плагинов и отдаёт ``source`` (``device`` /
+  ``server``);
 * ``POST /api/cancel`` — остановить идущую генерацию (задача 0185):
   ``{"side": 0}`` / ``{"side": 1}`` — одну колонку, ``{}`` — обе. Отмена идёт
   до C-рантайма (``vtm_api_cancel`` → ``VTM_API_CANCELLED``), а не только
@@ -285,6 +295,28 @@ CLIENT_POLL_S = 0.05
 #: вопросом. Отмена — атомарный флаг в C (штатно <100 мс), запас на медленный
 #: токен и закрытие потока адаптера.
 PREEMPT_TIMEOUT_S = 5.0
+#: Где играет звук (ADR 0024, задача 0239). ``0`` (по умолчанию) — сервер
+#: играет сам, как раньше, и событие ``action`` не шлёт; ``1`` — плагины
+#: возвращают ``actions``, сервер отдаёт их приложению, исполняет устройство.
+DEVICE_AUDIO_ENV = "EVA_DEVICE_AUDIO"
+#: Виды действий контракта (ADR 0024). Список — документация и предупреждение
+#: в лог: незнакомый вид всё равно уходит приложению, чтобы новый сервер не
+#: ломал старый клиент молча (клиент отвечает ``ok:false`` с понятным текстом).
+ACTION_KINDS = frozenset(
+    {
+        "music.play",
+        "music.pause",
+        "music.next",
+        "music.prev",
+        "music.stop",
+        "music.volume",
+        "audio.play",
+        "audio.stop",
+        "audio.volume",
+    }
+)
+#: Сколько последних результатов действий помним для ``GET /api/action/<id>``.
+ACTION_RESULTS_LIMIT = 64
 
 
 # --------------------------------------------------------------------------- #
@@ -2268,19 +2300,218 @@ def _plugin_image_rel(path: object) -> str | None:
     return relative
 
 
+# --------------------------------------------------------------------------- #
+# Протокол действий (ADR 0024, задача 0239)
+# --------------------------------------------------------------------------- #
+
+
+def device_audio_enabled() -> bool:
+    """Играет ли звук на устройстве (``EVA_DEVICE_AUDIO=1``).
+
+    Переменная читается на каждый ответ, а не один раз при старте: тесты
+    переключают режим без перезапуска, а живой сервер можно перевести в
+    режим устройства, не пересобирая его. По умолчанию режим выключен —
+    сервер играет сам, как до ADR 0024.
+    """
+    raw = os.environ.get(DEVICE_AUDIO_ENV, "").strip().lower()
+    return raw in ("1", "true", "yes", "on")
+
+
+class _ActionIds:
+    """Идентификаторы действий одного ответа: счётчик на сторону.
+
+    ``id`` уникален внутри стороны (``a-1``, ``a-2``…). Плагин вправе прислать
+    свой ``id`` — его уважаем, но повтор (тот же ``id`` дважды в одном ответе)
+    не отправляем: приложение не должно исполнить действие два раза.
+    """
+
+    def __init__(self, side: int) -> None:
+        self.side = int(side)
+        self._next = 0
+        self._used: set[str] = set()
+
+    def take(self, raw: Any) -> str | None:
+        if isinstance(raw, str) and raw.strip():
+            value = raw.strip()
+            if len(value) > 64 or value in self._used:
+                return None
+            self._used.add(value)
+            return value
+        while True:
+            self._next += 1
+            value = "a-{}".format(self._next)
+            if value not in self._used:
+                self._used.add(value)
+                return value
+
+
+def _coerce_action(item: Any) -> dict[str, Any] | None:
+    """Проверить одно действие плагина; ``None`` — битое, пропускаем.
+
+    Контракт (ADR 0024): ``{"kind", "value"?, "url"?, "rate"?, "id"?}``.
+    ``kind`` — непустая строка (незнакомый вид не отбрасываем: приложение
+    ответит ``ok:false``). ``value`` — строка/число (название трека, громкость),
+    ``url`` — адрес записи (``/media/...`` или абсолютный), ``rate`` — темп
+    воспроизведения, разумные границы 0.25…4.0.
+    """
+    if not isinstance(item, Mapping):
+        return None
+    kind = item.get("kind")
+    if not isinstance(kind, str) or not kind.strip():
+        return None
+    kind = kind.strip()
+    if len(kind) > 64:
+        return None
+    action: dict[str, Any] = {"kind": kind}
+    value = item.get("value")
+    if isinstance(value, str):
+        if value.strip():
+            action["value"] = value.strip()[:512]
+    elif isinstance(value, (int, float)) and not isinstance(value, bool):
+        if not isinstance(value, float) or math.isfinite(value):
+            action["value"] = value
+    url = item.get("url")
+    if isinstance(url, str) and url.strip():
+        action["url"] = url.strip()[:2048]
+    rate = item.get("rate")
+    if isinstance(rate, (int, float)) and not isinstance(rate, bool):
+        rate_value = float(rate)
+        if math.isfinite(rate_value) and 0.25 <= rate_value <= 4.0:
+            action["rate"] = round(rate_value, 3)
+    raw_id = item.get("id")
+    if isinstance(raw_id, str) and raw_id.strip():
+        action["id"] = raw_id.strip()[:64]
+    return action
+
+
+def _action_events(
+    reply: Mapping[str, Any], side: int, *, device: bool
+) -> list[dict[str, Any]]:
+    """Превратить ``actions`` ответа плагина в SSE-события.
+
+    В режиме ``EVA_DEVICE_AUDIO=0`` действий не шлём: плагин играет сам, как
+    раньше, а событие ``action`` приложению не нужно (ADR 0024). В режиме
+    устройства — по одному событию на действие, в порядке ответа плагина.
+    """
+    raw_actions = reply.get("actions") or []
+    if not raw_actions:
+        return []
+    plugin_id = str(reply.get("plugin") or "?")
+    if not device:
+        logger.info(
+            "плагин %s: действий %d, не отправляю (EVA_DEVICE_AUDIO=0)",
+            plugin_id,
+            len(raw_actions),
+        )
+        return []
+    ids = _ActionIds(side)
+    events: list[dict[str, Any]] = []
+    for item in raw_actions:
+        action = _coerce_action(item)
+        if action is None:
+            logger.warning("плагин %s: битое действие пропущено: %r", plugin_id, item)
+            continue
+        if action["kind"] not in ACTION_KINDS:
+            # Не отбрасываем: контракт новый, приложение обязано ответить
+            # ok:false с понятным текстом, а чат — продолжиться.
+            logger.warning(
+                "плагин %s: незнакомый вид действия %r — отдаю как есть",
+                plugin_id,
+                action["kind"],
+            )
+        action_id = ids.take(action.get("id"))
+        if action_id is None:
+            logger.warning(
+                "плагин %s: повтор действия с id=%r пропущен",
+                plugin_id,
+                action.get("id"),
+            )
+            continue
+        event: dict[str, Any] = {
+            "type": "action",
+            "side": side,
+            "kind": action["kind"],
+            "id": action_id,
+        }
+        for key in ("value", "url", "rate"):
+            if key in action:
+                event[key] = action[key]
+        events.append(event)
+    return events
+
+
+class _ActionResultStore:
+    """Последние результаты действий устройства (``GET /api/action/<id>``).
+
+    Память на процесс: это журнал для приложения и отладки, а не база.
+    Храним 64 записи, старые вытесняются; повторный отчёт с тем же ``id``
+    обновляет запись, а не плодит копии.
+    """
+
+    def __init__(self, limit: int = ACTION_RESULTS_LIMIT) -> None:
+        self._limit = max(1, int(limit))
+        self._lock = threading.Lock()
+        self._items: dict[str, dict[str, Any]] = {}
+        self._order: list[str] = []
+
+    def put(self, action_id: str, ok: bool, detail: str) -> dict[str, Any]:
+        record = {"id": action_id, "ok": bool(ok), "detail": detail}
+        with self._lock:
+            if action_id in self._items:
+                self._order.remove(action_id)
+            self._items[action_id] = record
+            self._order.append(action_id)
+            while len(self._order) > self._limit:
+                old = self._order.pop(0)
+                self._items.pop(old, None)
+        return dict(record)
+
+    def get(self, action_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            record = self._items.get(action_id)
+            return dict(record) if record is not None else None
+
+
+def _merge_audio_state(
+    device: Sequence[str], server: Sequence[str]
+) -> list[str]:
+    """Объединить «что играет» устройства и плагинов без повторов.
+
+    Устройство — источник правды (ADR 0024), поэтому его записи идут первыми;
+    плагины добавляют то, о чём устройство ещё не знает (старый клиент или
+    локальный сервер).
+    """
+    merged: list[str] = []
+    for name in list(device) + list(server):
+        value = str(name).strip()
+        if value and value not in merged:
+            merged.append(value)
+    return merged
+
+
 def _coerce_plugin_reply(
     result: Any, plugin_id: str
 ) -> dict[str, Any] | None:
-    """Привести ответ плагина к ``{"plugin", "text", "images", "silent"}``.
+    """Привести ответ плагина к ``{"plugin", "text", "images", "silent", "actions"}``.
 
     Строка — прежний контракт (задачи 0218/0220); словарь ``{"text",
     "images"}`` — расширение 0221, ``silent`` — 0223 (запись сказки играет
-    сама, голос Евы поверх неё не нужен). Пустой/битый ответ = плагин не
-    ответил.
+    сама, голос Евы поверх неё не нужен), ``actions`` — ADR 0024/0239
+    (плагин возвращает намерения, сервер отдаёт их устройству). Пустой/битый
+    ответ = плагин не ответил; ответ только с ``actions`` (без текста) —
+    ответил, иначе в режиме устройства действие потерялось бы.
     """
     if isinstance(result, Mapping):
         body = result.get("text")
-        if not isinstance(body, str) or not body.strip():
+        actions: list[dict[str, Any]] = []
+        raw_actions = result.get("actions")
+        if isinstance(raw_actions, (list, tuple)):
+            for item in raw_actions:
+                action = _coerce_action(item)
+                if action is not None:
+                    actions.append(action)
+        text_value = body.strip() if isinstance(body, str) else ""
+        if not text_value and not actions:
             return None
         images: list[dict[str, Any]] = []
         raw_images = result.get("images")
@@ -2307,9 +2538,10 @@ def _coerce_plugin_reply(
         images.sort(key=lambda image: image["after_chars"])
         return {
             "plugin": plugin_id,
-            "text": body.strip(),
+            "text": text_value,
             "images": images,
             "silent": bool(result.get("silent")),
+            "actions": actions,
         }
     if isinstance(result, str) and result.strip():
         return {
@@ -2317,6 +2549,7 @@ def _coerce_plugin_reply(
             "text": result.strip(),
             "images": [],
             "silent": False,
+            "actions": [],
         }
     return None
 
@@ -2461,16 +2694,28 @@ def _run_side(
     # сервер не зовёт модель вовсе. Это и быстрее, и надёжнее — 4B не
     # перепишет сказку своими словами и не «потеряет» музыкальную команду.
     # Словарь с ``images`` (задача 0221) идёт сюда же: картинки вставляются
-    # между delta-кусками по ``after_chars``.
+    # между delta-кусками по ``after_chars``. ``actions`` (ADR 0024/0239) —
+    # намерения для устройства: в режиме ``EVA_DEVICE_AUDIO=1`` сервер шлёт
+    # их событиями ``action`` и сам звук не трогает; в режиме 0 — игнорирует.
     plugin_reply = (
         _plugin_reply(server, messages[-1].get("content", ""))
         if server is not None
         else None
     )
     if plugin_reply is not None:
+        for action_event in _action_events(
+            plugin_reply, index, device=device_audio_enabled()
+        ):
+            events.put(action_event)
         original = plugin_reply["text"]
-        filtered = filters.feed(original) if filters is not None else original
-        filtered = gender.feed(filtered) + gender.flush()
+        if original:
+            filtered = (
+                filters.feed(original) if filters is not None else original
+            )
+            filtered = gender.feed(filtered) + gender.flush()
+        else:
+            # Ответ только с действиями: текста нет, озвучивать нечего.
+            filtered = ""
         images = plugin_reply.get("images") or []
         silent = bool(plugin_reply.get("silent"))
         if filtered:
@@ -2513,6 +2758,11 @@ def _run_side(
                         "silent": silent,
                     }
                 )
+        elif images:
+            # Действия без текста, но с картинками: показывать их всё равно
+            # есть где — приложение рисует их по мере прихода.
+            for image in images:
+                events.put(_image_event(plugin_reply["plugin"], image, index))
         events.put(
             {
                 "type": "done",
@@ -4764,6 +5014,13 @@ class ChatHTTPServer(ThreadingHTTPServer):
         self.plugins = (
             plugins if plugins is not None else default_plugin_registry()
         )
+        # Протокол действий (ADR 0024, задача 0239): результаты, которые вернуло
+        # устройство, и «что играет» по его словам. Память на процесс: отчёт
+        # нужен для журнала и ``GET /api/action/<id>``, переживать рестарт ему
+        # не зачем.
+        self.action_results = _ActionResultStore(ACTION_RESULTS_LIMIT)
+        self.audio_lock = threading.Lock()
+        self._device_audio: list[str] = []
         # Память диалога (задача 0182): история user/assistant на колонку.
         # 0 токенов — истории нет (каждый вопрос с чистого листа).
         self.history = ChatHistory(
@@ -4787,6 +5044,20 @@ class ChatHTTPServer(ThreadingHTTPServer):
         super().__init__(server_address, ChatRequestHandler)
         if self.keep_alive is not None and self.keep_alive > 0:
             self.start_reaper()
+
+    # -- состояние звука устройства (ADR 0024, задача 0239) ------------------
+
+    def set_device_audio(self, playing: Sequence[str]) -> list[str]:
+        """Запомнить, что играет на устройстве (``POST /api/audio/state``)."""
+        values = [str(item).strip() for item in playing if str(item).strip()]
+        with self.audio_lock:
+            self._device_audio = values
+        return list(values)
+
+    def device_audio(self) -> list[str]:
+        """Снимок состояния звука, о котором сообщило устройство."""
+        with self.audio_lock:
+            return list(self._device_audio)
 
     # -- отмена идущих генераций (задача 0185) ------------------------------
 
@@ -4950,14 +5221,10 @@ class ChatRequestHandler(BaseHTTPRequestHandler):
             elif path == "/api/plugins":
                 self._send_json(200, self.server.plugins.as_dict())
             elif path == "/api/audio/active":
-                try:
-                    playing = self.server.plugins.audio_playing()
-                except Exception:  # noqa: BLE001
-                    logger.exception("аудио: опрос состояния упал")
-                    playing = []
-                self._send_json(
-                    200, {"active": bool(playing), "plugins": playing}
-                )
+                self._handle_audio_active()
+            elif path.startswith("/api/action/"):
+                # Результат действия устройства (ADR 0024, задача 0239).
+                self._handle_action_get(path[len("/api/action/") :])
             elif path == "/health":
                 self._send_json(200, {"status": "ok"})
             elif path == "/favicon.ico":
@@ -4973,6 +5240,11 @@ class ChatRequestHandler(BaseHTTPRequestHandler):
                 )
             else:
                 self._send_text(404, "Страница не найдена.")
+        except ClientError as exc:
+            self._send_json(
+                exc.status,
+                {"error": {"code": exc.code, "message": exc.message}},
+            )
         except _CLIENT_GONE:
             self.close_connection = True
         except Exception:  # noqa: BLE001 - наружу только человеческий текст
@@ -5010,6 +5282,12 @@ class ChatRequestHandler(BaseHTTPRequestHandler):
                 return
             if path == "/api/audio/active":
                 self._handle_audio_active()
+                return
+            if path == "/api/audio/state":
+                self._handle_audio_state()
+                return
+            if path == "/api/action/result":
+                self._handle_action_result()
                 return
             if path == "/api/audio/stop":
                 self._handle_audio_stop()
@@ -5375,18 +5653,129 @@ class ChatRequestHandler(BaseHTTPRequestHandler):
     # -- плагины (задача 0209) -----------------------------------------------
 
     def _handle_audio_active(self) -> None:
-        """``GET /api/audio/active`` — играет ли внешнее аудио.
+        """``GET /api/audio/active`` — играет ли звук и на чьей стороне.
 
         Приложение опрашивает этот эндпоинт и глушит микрофон, пока звучит
         музыка или запись сказки: иначе распознавание принимает слова песни
-        за речь пользователя (0236).
+        за речь пользователя (0236). С ADR 0024 (задача 0239) источником
+        правды становится устройство: оно шлёт ``POST /api/audio/state``, а
+        ответ объединяет его список с тем, что видят плагины сервера.
+        ``plugins`` остаётся для совместимости со старым приложением и теперь
+        содержит объединённый список; ``source`` говорит, кто главный.
         """
         try:
-            playing = self.server.plugins.audio_playing()
+            server_playing = self.server.plugins.audio_playing()
         except Exception:  # noqa: BLE001 - состояние не должно ломать запрос
             logger.exception("аудио: опрос состояния упал")
-            playing = []
-        self._send_json(200, {"active": bool(playing), "plugins": playing})
+            server_playing = []
+        device_playing = self.server.device_audio()
+        playing = _merge_audio_state(device_playing, server_playing)
+        self._send_json(
+            200,
+            {
+                "active": bool(playing),
+                "plugins": playing,
+                "device": device_playing,
+                "source": "device" if device_playing else "server",
+            },
+        )
+
+    def _handle_audio_state(self) -> None:
+        """``POST /api/audio/state`` — устройство сообщает, что играет.
+
+        Тело — ``{"playing": ["music"]}`` (пустой список — тишина). Это не
+        команда, а факт: сервер запоминает его и отдаёт в
+        ``GET /api/audio/active``. Ошибка в теле — 400: лучше честный отказ,
+        чем «играет» из ниоткуда.
+        """
+        payload = self._read_json_body()
+        if not isinstance(payload, Mapping):
+            raise ClientError("Тело запроса должно быть JSON-объектом.")
+        raw_playing = payload.get("playing")
+        if not isinstance(raw_playing, list):
+            raise ClientError(
+                'Поле playing: ожидался список id, например ["music"].'
+            )
+        playing: list[str] = []
+        for index, item in enumerate(raw_playing):
+            if not isinstance(item, str):
+                raise ClientError(
+                    "Поле playing[{}]: ожидалась строка (id плагина).".format(
+                        index
+                    )
+                )
+            value = item.strip()
+            if not value:
+                continue
+            if len(value) > 64:
+                raise ClientError(
+                    "Поле playing[{}]: слишком длинный id.".format(index)
+                )
+            if value not in playing:
+                playing.append(value)
+        if len(playing) > 32:
+            raise ClientError("Поле playing: не больше 32 записей.")
+        self.server.set_device_audio(playing)
+        logger.info(
+            "аудио: устройство сообщило: %s", ", ".join(playing) or "тишина"
+        )
+        self._send_json(
+            200,
+            {
+                "playing": playing,
+                "active": bool(playing),
+                "source": "device" if playing else "server",
+            },
+        )
+
+    def _handle_action_result(self) -> None:
+        """``POST /api/action/result`` — факт исполнения действия устройством.
+
+        Тело — ``{"id": "a-1", "ok": true, "detail": "играет «Кино»"}``.
+        Результат запоминаем (последние 64) для ``GET /api/action/<id>`` и
+        пишем строку в лог: по ней видно, что устройство реально сделало.
+        """
+        payload = self._read_json_body()
+        if not isinstance(payload, Mapping):
+            raise ClientError("Тело запроса должно быть JSON-объектом.")
+        raw_id = payload.get("id")
+        if not isinstance(raw_id, str) or not raw_id.strip():
+            raise ClientError(
+                'Поле id: нужен идентификатор действия (например, "a-1").'
+            )
+        action_id = raw_id.strip()
+        if len(action_id) > 120:
+            raise ClientError("Поле id: слишком длинный идентификатор.")
+        ok = payload.get("ok")
+        if not isinstance(ok, bool):
+            raise ClientError("Поле ok: ожидалось true или false.")
+        detail = payload.get("detail", "")
+        if detail is None:
+            detail = ""
+        if not isinstance(detail, str):
+            raise ClientError("Поле detail: ожидалась строка.")
+        detail = detail.strip()
+        if len(detail) > 2000:
+            detail = detail[:2000]
+        record = self.server.action_results.put(action_id, ok, detail)
+        logger.info("действие %s: %s %s", action_id, ok, detail or "—")
+        self._send_json(200, record)
+
+    def _handle_action_get(self, raw_id: str) -> None:
+        """``GET /api/action/<id>`` — что устройство ответило про действие."""
+        action_id = unquote(raw_id).strip()
+        record = (
+            self.server.action_results.get(action_id) if action_id else None
+        )
+        if record is None:
+            raise ClientError(
+                "Результат действия {!r} не найден (помним последние {}).".format(
+                    action_id, ACTION_RESULTS_LIMIT
+                ),
+                status=404,
+                code="action_not_found",
+            )
+        self._send_json(200, record)
 
     def _handle_audio_stop(self) -> None:
         """Остановить внешнее воспроизведение (запись сказки, музыка, радио).

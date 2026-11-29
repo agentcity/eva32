@@ -893,13 +893,16 @@ class PluginRegistry:
         """Первый плагин, который ответил сам; ``None`` — пусть отвечает модель.
 
         Ошибка плагина не ломает чат: пишем в лог и пробуем следующий.
+        Словарь ``{"text", "images", "silent", "actions"}`` возвращаем как
+        есть: ADR 0024 (задача 0239) разрешает ответ только с ``actions`` —
+        текст тогда пустой, но это ответ, а не «плагин промолчал».
         """
-        text = str(question or "").strip()
-        if not text:
+        question_text = str(question or "").strip()
+        if not question_text:
             return None
         for binding in self.answers():
             try:
-                result = binding.run(binding.ctx, text)
+                result = binding.run(binding.ctx, question_text)
             except Exception as exc:  # noqa: BLE001
                 self._note_error(binding.plugin_id, f"{type(exc).__name__}: {exc}")
                 logger.warning("плагин %s: answer упал: %s", binding.plugin_id, exc)
@@ -907,13 +910,18 @@ class PluginRegistry:
             if isinstance(result, str) and result.strip():
                 return result.strip()
             # Ответ может быть словарём: {"text", "images", "silent"} —
-            # сказки с картинками (0221) и готовая озвучка (0223). Раньше
-            # такой ответ молча отбрасывался, и плагин «не срабатывал».
+            # сказки с картинками (0221) и готовая озвучка (0223), плюс
+            # {"actions"} — намерения для устройства (0239). Раньше такой
+            # ответ молча отбрасывался, и плагин «не срабатывал».
             if isinstance(result, Mapping):
-                text = str(result.get("text") or "").strip()
-                if text:
+                body = str(result.get("text") or "").strip()
+                raw_actions = result.get("actions")
+                has_actions = isinstance(raw_actions, (list, tuple)) and any(
+                    isinstance(item, Mapping) for item in raw_actions
+                )
+                if body or has_actions:
                     payload = dict(result)
-                    payload["text"] = text
+                    payload["text"] = body
                     return payload
         return None
 
