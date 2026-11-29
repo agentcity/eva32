@@ -1573,5 +1573,12 @@
     "status": "in_progress",
     "file": "0243-qwen35-hybrid-import.md",
     "assignee": "agent:hybrid-import"
+  },
+  {
+    "id": "0244",
+    "title": "CUDA-бэкенд ВТМ: каркас",
+    "status": "in_progress",
+    "file": "0244-cuda-backend-skeleton.md",
+    "assignee": "agent:cuda-skeleton"
   }
 ]
