@@ -49,6 +49,39 @@ METAL_HDR =
 PLATFORM_LIBS =
 endif
 
+# --- CUDA-бэкенд (задача 0244) --------------------------------------------
+# backend_cuda.cu — каркас бэкенда (интерфейс, сборка, заглушки; ядра будут
+# написаны на NVIDIA-машине). WITH_CUDA=auto: nvcc найден -> TU компилируется
+# nvcc и линкуется -lcudart; иначе backend_scalar.c даёт заглушки vtm_cuda_*
+# (VTM_WITH_CUDA=0), и macOS/Linux без CUDA собираются как раньше.
+# WITH_CUDA=1 без nvcc — явная ошибка (лучше, чем молча CPU-путь).
+# WITH_CUDA=0 выключает CUDA даже при установленном Toolkit.
+NVCC      ?= nvcc
+CUDA_NVCC := $(shell command -v $(NVCC) 2>/dev/null)
+WITH_CUDA ?= auto
+ifeq ($(WITH_CUDA),auto)
+  ifneq ($(CUDA_NVCC),)
+    WITH_CUDA := 1
+  else
+    WITH_CUDA := 0
+  endif
+endif
+ifeq ($(WITH_CUDA),1)
+  ifeq ($(CUDA_NVCC),)
+    $(error WITH_CUDA=1, но nvcc не найден: задайте NVCC=/path/to/nvcc или WITH_CUDA=0)
+  endif
+  CPPFLAGS += -DVTM_WITH_CUDA=1
+  CUDA_OBJ = backend_cuda.o
+  PLATFORM_LIBS += -lcudart
+else
+  CPPFLAGS += -DVTM_WITH_CUDA=0
+  CUDA_OBJ =
+endif
+# nvcc не понимает C-шные -std=c99/-Werror из CFLAGS, поэтому у него свои
+# флаги; хост-компилятору оставляем -fPIC (нужен для .so/тестов на Linux) и
+# обычные предупреждения без -Werror (nvcc добавляет свои служебные).
+NVCCFLAGS ?= -std=c++17 -O2 -Xcompiler -fPIC -Xcompiler -Wall,-Wextra
+
 LIB      = libvtm.a
 BIN      = vtm
 # SIMD-ядра: backend_neon.c собирается всегда (на ARM — NEON, иначе только
@@ -93,8 +126,8 @@ endif
 $(BIN): main.o $(LIB) $(BRIDGE) $(TOK_OBJ)
 	$(CXX) $(CXXFLAGS) $(LDFLAGS) -o $@ main.o $(LIB) $(BRIDGE) $(TOK_OBJ) $(LDLIBS) $(THREAD_LIBS) $(PLATFORM_LIBS)
 
-$(LIB): $(OBJ) $(METAL_OBJ)
-	$(AR) rcs $@ $(OBJ) $(METAL_OBJ)
+$(LIB): $(OBJ) $(METAL_OBJ) $(CUDA_OBJ)
+	$(AR) rcs $@ $(OBJ) $(METAL_OBJ) $(CUDA_OBJ)
 
 %.o: %.c vtm.h vtm_internal.h vtm_backend.h sha256.h
 	$(CC) $(CPPFLAGS) $(CFLAGS) -I. -c -o $@ $<
@@ -106,6 +139,12 @@ $(METAL_HDR): vtm_metal.metal
 # -std=c99 не годится для .m; остальные флаги (включая -Werror) сохраняем.
 backend_metal.o: backend_metal.m $(METAL_HDR) vtm.h vtm_internal.h vtm_backend.h
 	$(CC) $(CPPFLAGS) $(filter-out -std=c99,$(CFLAGS)) -std=gnu11 -I. -c -o $@ $<
+
+# CUDA-каркас: host-код, без __global__-ядер. Когда появятся device-ядра,
+# для их линковки может понадобиться -rdc=true + nvcc -dlink (см. docs/cuda.md);
+# в каркасе device-кода нет, поэтому обычного ar достаточно.
+backend_cuda.o: backend_cuda.cu vtm.h vtm_internal.h vtm_backend.h
+	$(NVCC) $(CPPFLAGS) $(NVCCFLAGS) -I. -c -o $@ $<
 
 # Необязательный metallib: без Metal Toolchain цель честно говорит, что MSL
 # будет компилироваться в рантайме, и не валит сборку.
@@ -304,4 +343,4 @@ bench-sha: $(TEST_SHA_BIN)
 clean:
 	rm -f *.o $(LIB) $(BIN) $(TEST_BIN) \
 		$(TEST_API_BIN) $(TEST_SESSION_BIN) $(TEST_SHA_BIN) $(BENCH_BIN) \
-		$(TSAN_BIN) $(METAL_OBJ) $(METAL_HDR) vtm.metallib vtm_metal.air
+		$(TSAN_BIN) $(METAL_OBJ) $(METAL_HDR) backend_cuda.o vtm.metallib vtm_metal.air

@@ -34,6 +34,13 @@
 #define VTM_WITH_METAL 0
 #endif
 
+// CUDA-бэкенд (0244) собирается только при найденном nvcc; Makefile задаёт
+// VTM_WITH_CUDA=1 и добавляет backend_cuda.o. Иначе — заглушки ниже, чтобы
+// символы vtm_cuda_* были в libvtm.a на любой платформе без CUDA.
+#ifndef VTM_WITH_CUDA
+#define VTM_WITH_CUDA 0
+#endif
+
 // Заглушки Metal-API для сборки без Metal (WITH_METAL=0, не-Darwin): тесты и
 // bench_backend ссылаются на эти символы независимо от наличия бэкенда.
 #if !VTM_WITH_METAL
@@ -157,6 +164,132 @@ int vtm_metal_attn_prefill(float *out, const float *q, const float *kc,
     return 1;
 }
 int vtm_metal_gemm_pad(void) { return 1; }
+#endif
+
+// Заглушки CUDA-API (задача 0244) для сборки без nvcc (VTM_WITH_CUDA=0).
+// Контракт — как у заглушек Metal: всё, что «не взялся», возвращает 1/-1, и
+// вызывающий идёт CPU-путём. vtm_cuda_available()==0 и vtm_cuda_compiled()==0
+// — честный ответ «CUDA в этой сборке нет»; vtm_backend_by_name("cuda")
+// обрабатывает это отдельно и печатает понятную строку (backend_neon.c).
+#if !VTM_WITH_CUDA
+int vtm_cuda_available(void) { return 0; }
+int vtm_cuda_compiled(void) { return 0; }
+int vtm_cuda_ready(void) { return 0; }
+int vtm_cuda_active(void) { return 0; }
+int vtm_cuda_gemv_active(void) { return 0; }
+int vtm_cuda_mode(void) { return VTM_CUDA_OFF; }
+void vtm_cuda_set_mode(int mode) { (void)mode; }
+void vtm_cuda_set_active(int on) { (void)on; }
+void vtm_cuda_forget_all(void) { }
+double vtm_cuda_min_mac(void) { return 0.0; }
+const vtm_backend *vtm_backend_cuda(void) { return NULL; }
+int vtm_cuda_q4k_gemv(float *y, const uint8_t *b, const float *x, int r,
+                      int c) {
+    (void)y; (void)b; (void)x; (void)r; (void)c;
+    return -1;
+}
+int vtm_cuda_q6k_gemv(float *y, const uint8_t *b, const float *x, int r,
+                      int c) {
+    (void)y; (void)b; (void)x; (void)r; (void)c;
+    return -1;
+}
+int vtm_cuda_i8_gemv(float *y, const int8_t *q, const float *sc,
+                     const float *x, int r, int c) {
+    (void)y; (void)q; (void)sc; (void)x; (void)r; (void)c;
+    return -1;
+}
+int vtm_cuda_qk_gemm(int kind, float *y, const void *w, const float *sc,
+                     const float *x, int rows, int cols, int ntok) {
+    (void)kind; (void)y; (void)w; (void)sc; (void)x; (void)rows; (void)cols;
+    (void)ntok;
+    return -1;
+}
+int vtm_cuda_qk_gemm_arena(int kind, const void *w, const float *scales,
+                           int rows, int cols, int n_tokens,
+                           const float *x, int x_stride,
+                           float *y, int y_stride) {
+    (void)kind; (void)w; (void)scales; (void)rows; (void)cols; (void)n_tokens;
+    (void)x; (void)x_stride; (void)y; (void)y_stride;
+    return 1;  // «не взял» — считаем CPU-путём
+}
+int vtm_cuda_gemm_flush(void) { return 0; }
+int vtm_cuda_attn_prefill(float *out, const float *q, const float *kc,
+                          const float *vc, int n_heads, int n_kv_heads,
+                          int head_dim, int kv_dim, int win, int n_tokens,
+                          int pos0, int q_stride, int out_stride) {
+    (void)out; (void)q; (void)kc; (void)vc; (void)n_heads; (void)n_kv_heads;
+    (void)head_dim; (void)kv_dim; (void)win; (void)n_tokens; (void)pos0;
+    (void)q_stride; (void)out_stride;
+    return 1;
+}
+int vtm_cuda_gemm_pad(void) { return 1; }
+int vtm_cuda_batch_arena(const void *ptr, size_t bytes) {
+    (void)ptr; (void)bytes;
+    return -1;
+}
+void vtm_cuda_batch_arena_drop(const void *ptr) { (void)ptr; }
+int vtm_cuda_defer_begin(void) { return -1; }
+int vtm_cuda_defer_active(void) { return 0; }
+int vtm_cuda_defer_gemv(int kind, float *y, const void *w, const float *sc,
+                        const float *x, int r, int c) {
+    (void)kind; (void)y; (void)w; (void)sc; (void)x; (void)r; (void)c;
+    return 1;
+}
+int vtm_cuda_defer_submit(void) { return -1; }
+int vtm_cuda_defer_wait(void) { return -1; }
+int vtm_cuda_defer_end(void) { return -1; }
+int vtm_cuda_graph_available(void) { return 0; }
+int vtm_cuda_graph_active(void) { return 0; }
+int vtm_cuda_graph_begin(void) { return -1; }
+int vtm_cuda_graph_end(void) { return -1; }
+int vtm_cuda_graph_gemv(int kind, float *y, const void *w, const float *sc,
+                        const float *x, int r, int c) {
+    (void)kind; (void)y; (void)w; (void)sc; (void)x; (void)r; (void)c;
+    return -1;
+}
+int vtm_cuda_graph_norm(float *y, const float *x, const float *w, int dim,
+                        int rows, float eps) {
+    (void)y; (void)x; (void)w; (void)dim; (void)rows; (void)eps;
+    return -1;
+}
+int vtm_cuda_graph_rope(float *y, const float *x, int heads, int head_dim,
+                        int interleaved, int pos, double theta) {
+    (void)y; (void)x; (void)heads; (void)head_dim; (void)interleaved;
+    (void)pos; (void)theta;
+    return -1;
+}
+int vtm_cuda_graph_silu(float *y, const float *x, int n) {
+    (void)y; (void)x; (void)n;
+    return -1;
+}
+int vtm_cuda_graph_copy(float *y, const float *x, int n) {
+    (void)y; (void)x; (void)n;
+    return -1;
+}
+int vtm_cuda_graph_mul(float *y, const float *a, const float *b, int n) {
+    (void)y; (void)a; (void)b; (void)n;
+    return -1;
+}
+int vtm_cuda_graph_add(float *y, const float *a, const float *b, int n) {
+    (void)y; (void)a; (void)b; (void)n;
+    return -1;
+}
+int vtm_cuda_graph_kvw(float *kc, const float *k, float *vc, const float *v,
+                       int kv_dim, int slot) {
+    (void)kc; (void)k; (void)vc; (void)v; (void)kv_dim; (void)slot;
+    return -1;
+}
+int vtm_cuda_graph_attn(float *out, const float *q, const float *kc,
+                        const float *vc, int n_heads, int n_kv_heads,
+                        int head_dim, int kv_dim, int win, int n_keys,
+                        int slot0) {
+    (void)out; (void)q; (void)kc; (void)vc; (void)n_heads; (void)n_kv_heads;
+    (void)head_dim; (void)kv_dim; (void)win; (void)n_keys; (void)slot0;
+    return -1;
+}
+void vtm_cuda_stats_get(vtm_cuda_stats *out) {
+    if (out) memset(out, 0, sizeof *out);
+}
 #endif
 
 #include <math.h>
@@ -2748,10 +2881,10 @@ void vtm_backend_forget_metal(void) {
 }
 
 void vtm_backend_note_active(const vtm_backend *b) {
-#if VTM_WITH_METAL
     // Имя — единственный источник правды: vtm_set_backend() не получает
     // отдельного режима, а benchmark/CLI меняют бэкенд на лету.
     const char *n = (b && b->name) ? b->name : "";
+#if VTM_WITH_METAL
     if (strcmp(n, "metal") == 0)
         vtm_metal_set_mode(VTM_METAL_FULL);
     else if (strcmp(n, "hybrid") == 0)
@@ -2759,7 +2892,15 @@ void vtm_backend_note_active(const vtm_backend *b) {
     else
         vtm_metal_set_mode(VTM_METAL_OFF);
 #else
-    (void)b;
+    (void)n;
+#endif
+#if VTM_WITH_CUDA
+    // В каркасе у CUDA ядер нет; флаг всё равно держим честным, чтобы будущие
+    // call-сайты не остались включёнными после смены бэкенда на scalar/simd.
+    if (strcmp(n, "cuda") == 0)
+        vtm_cuda_set_mode(VTM_CUDA_FULL);
+    else
+        vtm_cuda_set_mode(VTM_CUDA_OFF);
 #endif
 }
 

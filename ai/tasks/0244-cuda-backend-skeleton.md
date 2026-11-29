@@ -5,7 +5,7 @@ title: CUDA-бэкенд ВТМ, каркас — чтобы ПК с NVIDIA за
 created_at: 2026-11-29T04:15:00Z
 author: yuri
 assignee: agent:cuda-skeleton
-status: in_progress
+status: done
 scope: {docs: true, code: true, data: false}
 ---
 
@@ -45,13 +45,55 @@ metal|hybrid, CUDA нет. Без него ПК с 5090 не ускорит ВТ
    сообщение «собрано без CUDA (нужен nvcc)».
 
 ## Критерии приёмки
-- [ ] `backend_cuda.cu` с полной поверхностью и заглушками
-- [ ] `make WITH_CUDA=auto` собирается без CUDA (macOS/Linux), с nvcc — путь
+- [x] `backend_cuda.cu` с полной поверхностью и заглушками
+- [x] `make WITH_CUDA=auto` собирается без CUDA (macOS/Linux), с nvcc — путь
       компиляции описан (проверить нельзя, пока нет железа — отметить)
-- [ ] `VTM_BACKEND=cuda` без CUDA: понятная ошибка
-- [ ] `docs/cuda.md` с картой ядер и порядком работ
-- [ ] тесты и полный набор зелёные
+- [x] `VTM_BACKEND=cuda` без CUDA: понятная ошибка
+- [x] `docs/cuda.md` с картой ядер и порядком работ
+- [x] тесты и полный набор зелёные
 
 ## Отчёт исполнителя
 
-_Заполняется по завершении._
+**Сделано.** `src/vtm/backend_cuda.cu` — каркас с той же поверхностью, что
+Metal: состояние/режимы, GEMV kind 6/7/4, `qk_gemm` и арена пачки
+(`qk_gemm_arena/gemm_flush/batch_arena/_drop/gemm_pad`), attention prefill,
+декод-сессия (defer), граф токена, `vtm_cuda_stats_get`,
+`vtm_backend_cuda()`. Все операции возвращают «не взялся» (1/-1), `y` не
+трогают; `vtm_cuda_ready()==0` — единственная константа, которую надо
+переключить при появлении ядер.
+
+`vtm_backend.h` — объявления `vtm_cuda_*` и `vtm_cuda_stats`; `backend_scalar.c`
+— заглушки под `#if !VTM_WITH_CUDA` (линковка без CUDA). `backend_neon.c` —
+`vtm_backend_by_name("cuda")`, `cuda` в `auto` (только когда `compiled &&
+available && ready`), сброс режима CUDA при выборе другого бэкенда.
+`backend_scalar.c:vtm_backend_note_active` знает имя `cuda`.
+
+`Makefile`: `WITH_CUDA ?= auto`, поиск `nvcc` (`CUDA_NVCC`), `backend_cuda.o`
+через nvcc, `-lcudart`; `WITH_CUDA=1` без nvcc — явная ошибка. macOS/Linux без
+CUDA собираются как раньше; `make test` не меняется.
+
+`docs/cuda.md`: сборка (CUDA 12.x, `-gencode`, `-rdc/-dlink` для device-кода),
+отличие памяти от Metal (копия весов в VRAM, а не zero-copy), карта 17 ядер с
+источниками Metal/MSL и оценками, порядок работ (34–56 человеко-дней), риски.
+
+**Проверки (macOS M1 Pro, без nvcc):**
+
+* `make -C src/vtm test` — ok (включая новый `test_cuda_backend`);
+* `make -C src/vtm WITH_METAL=0 test` — ok;
+* `make -C src/vtm WITH_METAL=1 test` — ok;
+* `VTM_BACKEND=cuda ./src/vtm/vtm inspect demo/model.vtm` — rc=0, stderr:
+  `VTM: VTM_BACKEND=cuda: собрано без CUDA (нужен nvcc) — бэкенд simd (откат)`;
+* `make -C src/vtm WITH_CUDA=1` — падает с понятным текстом «nvcc не найден»
+  (проверено; это ожидаемо без Toolkit);
+* `python3 -m unittest tests.vtm.test_cuda_backend -v` — 2 ok;
+* `python3 -m unittest discover -s tests -q` — 2 падения из 3040, все вне CUDA
+  и из текущего WIP-дерева: `test_bench_shape` и `test_q4k_native` (изменённые
+  `tools/vtm_compile.py`, `tools/gguf_import.py`). `test_chat_server` —
+  флейк по `disk free` (в одном прогоне падал, в другом нет);
+  CUDA-проверка зелёная, `test_docs_fresh` проходит (дата в docs/cuda.md).
+
+**Не проверено:** сборка nvcc и работа на GPU (нет железа). `backend_cuda.cu`
+не компилировался nvcc — синтаксис/вызовы CUDA Runtime написаны по
+документации; risk в docs/cuda.md. Device-линковка (`-rdc=true`/`-dlink`) и
+архитектурные флаги появятся вместе с ядрами. `interp.c` пока не зовёт
+CUDA-ядра: это следующий шаг после их написания (docs/cuda.md, п. 6).

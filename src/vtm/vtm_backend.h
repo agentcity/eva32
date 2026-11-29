@@ -227,6 +227,142 @@ double vtm_metal_min_mac(void);
 void vtm_metal_forget_all(void);
 void vtm_backend_forget_metal(void);
 
+// --- CUDA-бэкенд, каркас (задача 0244) -------------------------------------
+//
+// Поверхность — та же, что у Metal (0192/0196/0204), но исполнитель другой:
+// GEMV kind 6/7 (Q4_K/Q6_K) и kind 4 (int8), батчевый GEMM prefill, attention,
+// граф токена и декод-сессия. Пока ядра не написаны, это КАРКАС: все операции
+// честно возвращают «не взялся» (1/-1), а вызывающий идёт прежним CPU-путём;
+// поведение сборки без CUDA не меняется (как заглушки Metal).
+//
+// Сборка. backend_cuda.cu компилируется nvcc (Makefile: WITH_CUDA=auto|0|1),
+// линкуется -lcudart. Без nvcc Makefile оставляет vtm_cuda_compiled()==0, а
+// backend_scalar.c даёт заглушки vtm_cuda_* — линковка работает на macOS/Linux
+// без CUDA. VTM_BACKEND=cuda без CUDA печатает понятную строку и откатывается
+// на simd/scalar, а не падает.
+//
+// Режимы — как у Metal (FULL/BATCH): в FULL на GPU уходят и поштучные GEMV, и
+// батчевые GEMM; в BATCH — только батчевые. Развилка по-прежнему в диспетчере
+// (auto|metal|cuda|hybrid|...), а не в ядре: «не умею» ядро возвращает только
+// при ошибке/неготовности. В каркасе vtm_cuda_gemv_active() всегда 0.
+#define VTM_CUDA_OFF   0
+#define VTM_CUDA_FULL  1
+#define VTM_CUDA_BATCH 2
+
+int vtm_cuda_available(void);   // 1 — устройство CUDA найдено
+int vtm_cuda_compiled(void);    // 1 — сборка с CUDA (без проверки устройства)
+int vtm_cuda_ready(void);       // 1 — ядра реализованы (каркас 0244: 0)
+int vtm_cuda_active(void);      // 1 — режим FULL или BATCH
+int vtm_cuda_gemv_active(void); // 1 — только FULL: поштучные GEMV на GPU
+int vtm_cuda_mode(void);        // VTM_CUDA_OFF/FULL/BATCH
+void vtm_cuda_set_mode(int mode);
+void vtm_cuda_set_active(int on);
+// Освободить device-буферы перед munmap/free модели. В каркасе — no-op.
+void vtm_cuda_forget_all(void);
+// .name == "cuda"; ядра — simd до появления CUDA-ядер (как metal/hybrid).
+// Без CUDA возвращает NULL (заглушка в backend_scalar.c).
+const vtm_backend *vtm_backend_cuda(void);
+
+// GEMV: 0 — успех, -1 — отказ (нет CUDA/ядра/формы/памяти). В каркасе -1.
+int vtm_cuda_q4k_gemv(float *y, const uint8_t *blocks, const float *x,
+                      int rows, int cols);
+int vtm_cuda_q6k_gemv(float *y, const uint8_t *blocks, const float *x,
+                      int rows, int cols);
+int vtm_cuda_i8_gemv(float *y, const int8_t *q, const float *scales,
+                     const float *x, int rows, int cols);
+
+// Батчевый GEMM prefill (kind: 0 — Q4_K, 1 — Q6_K, 2 — int8-таблица).
+// Раскладка — как у vtm_metal_qk_gemm: x[t*n_tokens + j], y[r*n_tokens + j].
+// 0 — успех, -1 — отказ; в каркасе -1 (CPU-путь).
+int vtm_cuda_qk_gemm(int kind, float *y, const void *w, const float *scales,
+                     const float *x, int rows, int cols, int n_tokens);
+
+// 0214-аналог: GEMM в арену пачки со stride на токен, dispatches копятся в
+// одном потоке/командной очереди до vtm_cuda_gemm_flush(). 0 — поставлено,
+// 1 — не взялся (в каркасе всегда 1), -1 — ошибка CUDA.
+int vtm_cuda_qk_gemm_arena(int kind, const void *w, const float *scales,
+                           int rows, int cols, int n_tokens,
+                           const float *x, int x_stride,
+                           float *y, int y_stride);
+int vtm_cuda_gemm_flush(void);
+// Attention пачки (C независимых декодных вниманий); 0 — dispatch, 1 — не
+// взялся (каркас), -1 — ошибка CUDA.
+int vtm_cuda_attn_prefill(float *out, const float *q, const float *kc,
+                          const float *vc, int n_heads, int n_kv_heads,
+                          int head_dim, int kv_dim, int win, int n_tokens,
+                          int pos0, int q_stride, int out_stride);
+// Хвост арены: сколько токенов-«пустышек» нужно тайловому ядру (0214: 32).
+int vtm_cuda_gemm_pad(void);
+// Привязать арену пачки к CUDA (device-копия или zero-copy pinned). Пока не
+// реализовано: -1 — пачка пойдёт CPU-путём.
+int vtm_cuda_batch_arena(const void *ptr, size_t bytes);
+void vtm_cuda_batch_arena_drop(const void *ptr);
+
+// Декод-сессия (defer): begin/active/gemv/submit/wait/end. Контракт — как у
+// vtm_metal_defer_*: 0 — принято, 1 — не отложено (считайте CPU), -1 — ошибка.
+// В каркасе begin/end/submit/wait — -1, gemv — 1.
+int vtm_cuda_defer_begin(void);
+int vtm_cuda_defer_active(void);
+int vtm_cuda_defer_gemv(int kind, float *y, const void *w,
+                        const float *scales, const float *x, int rows,
+                        int cols);
+int vtm_cuda_defer_submit(void);
+int vtm_cuda_defer_wait(void);
+int vtm_cuda_defer_end(void);
+
+// Граф одного токена (0204-аналог): все операции кодируются в один поток
+// CUDA и ждутся один раз перед сэмплингом. 0 — dispatch, -1 — граф не может
+// (в каркасе -1), после ошибки graph_end всегда -1.
+int vtm_cuda_graph_available(void);
+int vtm_cuda_graph_active(void);
+int vtm_cuda_graph_begin(void);
+int vtm_cuda_graph_end(void);
+int vtm_cuda_graph_gemv(int kind, float *y, const void *w,
+                        const float *scales, const float *x, int rows,
+                        int cols);
+int vtm_cuda_graph_norm(float *y, const float *x, const float *w, int dim,
+                        int rows, float eps);
+int vtm_cuda_graph_rope(float *y, const float *x, int heads, int head_dim,
+                        int interleaved, int pos, double theta);
+int vtm_cuda_graph_silu(float *y, const float *x, int n);
+int vtm_cuda_graph_copy(float *y, const float *x, int n);
+int vtm_cuda_graph_mul(float *y, const float *a, const float *b, int n);
+int vtm_cuda_graph_add(float *y, const float *a, const float *b, int n);
+int vtm_cuda_graph_kvw(float *kc, const float *k, float *vc, const float *v,
+                       int kv_dim, int slot);
+int vtm_cuda_graph_attn(float *out, const float *q, const float *kc,
+                        const float *vc, int n_heads, int n_kv_heads,
+                        int head_dim, int kv_dim, int win, int n_keys,
+                        int slot0);
+
+// Статистика CUDA-бэкенда (для бенчмарка/отчёта). Поля — как у Metal, плюс
+// compiled. В каркасе всё нулевое; last_error — текст последней ошибки.
+typedef struct vtm_cuda_stats {
+    int      available;
+    int      compiled;
+    int      active;
+    int      mode;          // VTM_CUDA_OFF/FULL/BATCH на момент опроса
+    uint64_t init_ms;       // инициализация контекста/модуля
+    uint64_t calls;         // успешных GEMV/GEMM
+    uint64_t failures;      // отказов CUDA (ядро вернуло -1)
+    uint64_t buffers;       // записей в кэше device-буферов
+    uint64_t device_bytes;  // байт весов в памяти GPU (копия/pinned)
+    uint64_t gemm_calls;    // батчевых GEMM prefill
+    uint64_t defer_ops;     // GEMV, отложенных в поток
+    uint64_t defer_waits;   // ожиданий отданных потоков
+    uint64_t wait_ns;       // суммарное время ожидания GPU
+    uint64_t gpu_ns;        // суммарное GPU-время (события/ nsys)
+    uint64_t graph_tokens;  // токенов, посчитанных одним графом
+    uint64_t graph_ops;     // dispatches в графах
+    uint64_t graph_fail;    // неудачных графов (откат на CPU)
+    char     last_error[256];
+} vtm_cuda_stats;
+
+void vtm_cuda_stats_get(vtm_cuda_stats *out);
+// Порог MAC, ниже которого GEMV остаётся на CPU (VTM_CUDA_MIN_MAC). В каркасе
+// 1048576, как у Metal; 0 — отдать GPU всё.
+double vtm_cuda_min_mac(void);
+
 
 // 1 — в сборке есть SIMD-ядра и CPU их поддерживает; 0 — будет откат на
 // скалярные ядра (vtm_backend_simd при этом всё равно корректен).
@@ -235,9 +371,11 @@ int vtm_simd_available(void);
 // "neon" | "avx2" | "none" — что реально используется (для логов/бенчмарка).
 const char *vtm_simd_isa(void);
 
-// Выбор бэкенда по имени: "auto" | "metal" | "hybrid" | "simd" | "scalar" |
-// "direct" | "lut" (NULL/"" — то же, что VTM_BACKEND из окружения).
-// Неизвестное имя — NULL.
+// Выбор бэкенда по имени: "auto" | "metal" | "hybrid" | "cuda" | "simd" |
+// "scalar" | "direct" | "lut" (NULL/"" — то же, что VTM_BACKEND из
+// окружения). Неизвестное имя — NULL; "cuda" без собранного/готового
+// CUDA-бэкенда — тоже NULL (причина печатается в stderr, VTM_BACKEND=cuda
+// откатывается на simd/scalar в vtm_backend_from_env).
 const vtm_backend *vtm_backend_by_name(const char *name);
 
 // Внутренний хук диспетчера: запомнить фактически выбранный бэкенд машины.

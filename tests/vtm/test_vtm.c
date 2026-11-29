@@ -4,6 +4,7 @@
 #define _POSIX_C_SOURCE 200809L
 
 #include "../../src/vtm/vtm.h"
+#include "../../src/vtm/vtm_backend.h"
 #include "../../src/vtm/trit.h"
 
 #include <limits.h>
@@ -7180,10 +7181,85 @@ static void test_gated_delta(void) {
     test_gated_delta_errors();
 }
 
+// --- CUDA-каркас (задача 0244) ---------------------------------------------
+//
+// На машине без nvcc проверяем ровно то, что обещает каркас: CUDA не
+// «притворяется» собранной, by_name("cuda") не отдаёт CUDA-бэкенд, а все
+// операции возвращают «не взялся» (1/-1), не трогая y. На машине с CUDA
+// (сборка WITH_CUDA=1) первые три проверки пропускаются, остальные остаются:
+// ядер ещё нет, ready()==0, операции те же заглушки.
+static void test_cuda_backend(void) {
+    const vtm_backend *be;
+    uint8_t w[144];
+    int8_t q[1];
+    float x[1], y[1], scales[1];
+    vtm_cuda_stats st;
+
+    memset(w, 0, sizeof w);
+    memset(q, 0, sizeof q);
+    x[0] = 2.0f;
+    y[0] = 123.0f;
+    scales[0] = 1.0f;
+
+#if !VTM_WITH_CUDA
+    CHECK(vtm_cuda_compiled() == 0);
+    CHECK(vtm_cuda_available() == 0);
+#endif
+    // Контракт выбора: без CUDA (или пока ядра не готовы) — NULL, а не
+    // бэкенд, который делает вид, что считает на GPU. Когда ready() станет 1,
+    // эту проверку нужно заменить на «не NULL и name == "cuda"».
+    be = vtm_backend_by_name("cuda");
+    CHECK(be == NULL);
+    CHECK(vtm_cuda_ready() == 0);   // каркас 0244: ядра ещё не написаны
+    CHECK(vtm_cuda_mode() == VTM_CUDA_OFF);
+
+    CHECK(vtm_cuda_q4k_gemv(y, w, x, 1, 1) == -1);
+    CHECK(vtm_cuda_q6k_gemv(y, w, x, 1, 1) == -1);
+    CHECK(vtm_cuda_i8_gemv(y, q, scales, x, 1, 1) == -1);
+    CHECK(vtm_cuda_qk_gemm(0, y, w, NULL, x, 1, 1, 1) == -1);
+    CHECK(vtm_cuda_qk_gemm_arena(0, w, NULL, 1, 1, 1, x, 0, y, 0) == 1);
+    CHECK(vtm_cuda_gemm_flush() == 0);
+    CHECK(vtm_cuda_attn_prefill(y, x, x, x, 1, 1, 1, 1, 1, 1, 0, 1, 1) == 1);
+    CHECK(vtm_cuda_gemm_pad() == 1);
+    CHECK(vtm_cuda_batch_arena(x, sizeof x) == -1);
+    vtm_cuda_batch_arena_drop(x);
+    CHECK(vtm_cuda_defer_begin() == -1);
+    CHECK(vtm_cuda_defer_active() == 0);
+    CHECK(vtm_cuda_defer_gemv(0, y, w, NULL, x, 1, 1) == 1);
+    CHECK(vtm_cuda_defer_submit() == -1);
+    CHECK(vtm_cuda_defer_wait() == -1);
+    CHECK(vtm_cuda_defer_end() == -1);
+    CHECK(vtm_cuda_graph_available() == 0);
+    CHECK(vtm_cuda_graph_active() == 0);
+    CHECK(vtm_cuda_graph_begin() == -1);
+    CHECK(vtm_cuda_graph_end() == -1);
+    CHECK(vtm_cuda_graph_gemv(0, y, w, NULL, x, 1, 1) == -1);
+    CHECK(vtm_cuda_graph_norm(y, x, x, 1, 1, 1e-6f) == -1);
+    CHECK(vtm_cuda_graph_rope(y, x, 1, 1, 0, 0, 10000.0) == -1);
+    CHECK(vtm_cuda_graph_silu(y, x, 1) == -1);
+    CHECK(vtm_cuda_graph_copy(y, x, 1) == -1);
+    CHECK(vtm_cuda_graph_mul(y, x, x, 1) == -1);
+    CHECK(vtm_cuda_graph_add(y, x, x, 1) == -1);
+    CHECK(vtm_cuda_graph_kvw(y, x, y, x, 1, 0) == -1);
+    CHECK(vtm_cuda_graph_attn(y, x, x, x, 1, 1, 1, 1, 1, 1, 0) == -1);
+
+    // Заглушки ничего не пишут: вызывающий обязан пойти CPU-путём.
+    CHECK(y[0] == 123.0f);
+    vtm_cuda_stats_get(&st);
+    CHECK(st.compiled == vtm_cuda_compiled());
+    CHECK(st.available == vtm_cuda_available());
+    CHECK(st.active == 0);
+    CHECK(st.mode == VTM_CUDA_OFF);
+    CHECK(st.calls == 0);
+    CHECK(st.failures == 0);
+    CHECK(st.last_error[0] == '\0');
+}
+
 // --- main ------------------------------------------------------------------
 
 int main(void) {
     test_trit_codec();
+    test_cuda_backend();
     test_load_and_tmv();
     test_v03_container();
     test_tmv_blocks();

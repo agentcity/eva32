@@ -36,6 +36,13 @@
 #define vtm_metal_set_active(on) ((void)(on))
 #endif
 
+// CUDA-бэкенд (0244): backend_cuda.cu собирается nvcc (WITH_CUDA=auto|1).
+// Без CUDA backend_scalar.c даёт заглушки vtm_cuda_*, поэтому вызовы ниже
+// линкуются всегда: vtm_cuda_available()/compiled() просто вернут 0.
+#ifndef VTM_WITH_CUDA
+#define VTM_WITH_CUDA 0
+#endif
+
 #if defined(__ARM_NEON) || defined(__ARM_NEON__)
 #include <arm_neon.h>
 // FEAT_DotProd (int8-dot, задача 0163): на Apple спрашиваем sysctl, на Linux —
@@ -4941,6 +4948,13 @@ const vtm_backend vtm_backend_simd = {
 #ifndef VTM_AUTO_HYBRID
 #define VTM_AUTO_HYBRID 0
 #endif
+// 0244: auto берёт CUDA только когда она собрана, устройство есть И ядра уже
+// реализованы (vtm_cuda_ready()). В каркасе ready()==0, поэтому auto на
+// NVIDIA-машине остаётся simd и не теряет батчевые CPU-пути; явный
+// VTM_BACKEND=cuda работает как честный CPU-путь с предупреждением.
+#ifndef VTM_AUTO_CUDA
+#define VTM_AUTO_CUDA 1
+#endif
 
 // Гибридный бэкенд (0198): ядра — simd, а батчевые GEMM prefill уходят на GPU
 // по vtm_metal_active(). Доступен только в сборке с Metal.
@@ -4948,6 +4962,7 @@ static const vtm_backend *backend_hybrid_or_simd(const char *why) {
 #if VTM_WITH_METAL
     if (vtm_metal_compiled() && vtm_metal_available()) {
         vtm_metal_set_mode(VTM_METAL_BATCH);
+        vtm_cuda_set_mode(VTM_CUDA_OFF);
         return vtm_backend_hybrid();
     }
     fprintf(stderr, "VTM: %s: Metal недоступен — бэкенд simd (откат)\n", why);
@@ -4955,6 +4970,7 @@ static const vtm_backend *backend_hybrid_or_simd(const char *why) {
     fprintf(stderr, "VTM: %s: сборка без Metal — бэкенд simd (откат)\n", why);
 #endif
     vtm_metal_set_active(0);
+    vtm_cuda_set_mode(VTM_CUDA_OFF);
     return vtm_simd_available() ? &vtm_backend_simd : &vtm_backend_scalar_lut;
 }
 
@@ -4967,8 +4983,18 @@ const vtm_backend *vtm_backend_by_name(const char *name) {
         // компилируются лениво при первом ядре.
         if (!vtm_simd_available()) {
             vtm_metal_set_active(0);
+            vtm_cuda_set_mode(VTM_CUDA_OFF);
             return &vtm_backend_scalar_lut;
         }
+#if VTM_WITH_CUDA && VTM_AUTO_CUDA
+        // 0244: CUDA — первая в списке, если собрана, устройство есть и ядра
+        // готовы. В каркасе ready()==0, ветвь не срабатывает.
+        if (vtm_cuda_compiled() && vtm_cuda_available() && vtm_cuda_ready()) {
+            vtm_cuda_set_mode(VTM_CUDA_FULL);
+            vtm_metal_set_active(0);
+            return vtm_backend_cuda();
+        }
+#endif
 #if VTM_WITH_METAL && VTM_AUTO_METAL
         // Устройство, а не только сборка: на машине без GPU auto остаётся simd.
         if (vtm_metal_compiled() && vtm_metal_available()) {
@@ -4988,10 +5014,35 @@ const vtm_backend *vtm_backend_by_name(const char *name) {
     if (strcmp(name, "hybrid") == 0) {
         return backend_hybrid_or_simd("hybrid");
     }
+    if (strcmp(name, "cuda") == 0) {
+#if VTM_WITH_CUDA
+        if (vtm_cuda_compiled() && vtm_cuda_available() && vtm_cuda_ready()) {
+            vtm_cuda_set_mode(VTM_CUDA_FULL);
+            vtm_metal_set_active(0);
+            return vtm_backend_cuda();
+        }
+        if (!vtm_cuda_available())
+            fprintf(stderr, "VTM: CUDA: устройство не найдено — "
+                            "бэкенд simd (откат)\n");
+        else
+            fprintf(stderr, "VTM: CUDA: ядра ещё не реализованы (каркас "
+                            "0244) — бэкенд simd (откат)\n");
+#else
+        fprintf(stderr, "VTM: VTM_BACKEND=cuda: собрано без CUDA "
+                        "(нужен nvcc) — бэкенд simd (откат)\n");
+#endif
+        vtm_cuda_set_mode(VTM_CUDA_OFF);
+        vtm_metal_set_active(0);
+        // Честный NULL: CUDA в этой сборке/на этой машине нет, а не
+        // «simd под именем cuda». VTM_BACKEND=cuda обрабатывается в
+        // vtm_backend_from_env() отдельно (понятная строка + CPU-откат).
+        return NULL;
+    }
     if (strcmp(name, "metal") == 0) {
 #if VTM_WITH_METAL
         if (vtm_metal_compiled()) {
             vtm_metal_set_active(1);
+            vtm_cuda_set_mode(VTM_CUDA_OFF);
             return vtm_backend_metal();
         }
         fprintf(stderr, "VTM: Metal недоступен — бэкенд simd (откат)\n");
@@ -4999,21 +5050,25 @@ const vtm_backend *vtm_backend_by_name(const char *name) {
         fprintf(stderr, "VTM: сборка без Metal — бэкенд simd (откат)\n");
 #endif
         vtm_metal_set_active(0);
+        vtm_cuda_set_mode(VTM_CUDA_OFF);
         return &vtm_backend_simd;
     }
     if (strcmp(name, "simd") == 0 || strcmp(name, "neon") == 0 ||
         strcmp(name, "avx2") == 0 || strcmp(name, "simd-neon") == 0 ||
         strcmp(name, "simd-avx2") == 0) {
         vtm_metal_set_active(0);
+        vtm_cuda_set_mode(VTM_CUDA_OFF);
         return &vtm_backend_simd;
     }
     if (strcmp(name, "scalar") == 0 || strcmp(name, "lut") == 0 ||
         strcmp(name, "scalar-lut243") == 0) {
         vtm_metal_set_active(0);
+        vtm_cuda_set_mode(VTM_CUDA_OFF);
         return &vtm_backend_scalar_lut;
     }
     if (strcmp(name, "direct") == 0 || strcmp(name, "scalar-direct") == 0) {
         vtm_metal_set_active(0);
+        vtm_cuda_set_mode(VTM_CUDA_OFF);
         return &vtm_backend_scalar_direct;
     }
     return NULL;
@@ -5030,9 +5085,19 @@ const vtm_backend *vtm_backend_from_env(void) {
     if (!env || !*env) return vtm_backend_by_name("auto");
     backend = vtm_backend_by_name(env);
     if (backend) return backend;
+    // cuda — известное имя, но недоступное: by_name() уже напечатал причину
+    // («собрано без CUDA (нужен nvcc)» / «устройство не найдено» / «ядра ещё
+    // не реализованы»). Откат — simd/scalar, без второго сообщения
+    // «неизвестный VTM_BACKEND».
+    if (strcmp(env, "cuda") == 0) {
+        vtm_metal_set_active(0);
+        vtm_cuda_set_mode(VTM_CUDA_OFF);
+        return vtm_simd_available() ? &vtm_backend_simd : &vtm_backend_scalar_lut;
+    }
     fprintf(stderr, "vtm: неизвестный VTM_BACKEND='%s' "
-                    "(auto|hybrid|metal|scalar|simd|direct), беру scalar\n",
-            env);
+                    "(auto|hybrid|metal|cuda|scalar|simd|direct), "
+                    "беру scalar\n", env);
     vtm_metal_set_active(0);
+    vtm_cuda_set_mode(VTM_CUDA_OFF);
     return &vtm_backend_scalar_lut;
 }

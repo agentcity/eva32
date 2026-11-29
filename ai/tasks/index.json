@@ -1577,7 +1577,7 @@
   {
     "id": "0244",
     "title": "CUDA-бэкенд ВТМ: каркас",
-    "status": "in_progress",
+    "status": "done",
     "file": "0244-cuda-backend-skeleton.md",
     "assignee": "agent:cuda-skeleton"
   }
