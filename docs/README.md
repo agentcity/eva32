@@ -87,3 +87,5 @@ python3 tools/check_vtm_docs.py       # опкоды и пути в docs/vtm.md 
 python3 tools/check_tasks.py          # реестр задач: id, файлы, разделы
 python3 -m unittest tests.test_docs_fresh   # сам чекер, без зависимости от «сегодня»
 ```
+
+- [ADR 0024 — граница приложение/сервер](adr/0024-client-server-split.md) — мозг в облаке, звук на устройстве; контракт `action`.

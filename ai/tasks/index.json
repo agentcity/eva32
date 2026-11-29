@@ -1545,5 +1545,19 @@
     "status": "done",
     "file": "0233-commands-doc.md",
     "assignee": "agent:commands-doc"
+  },
+  {
+    "id": "0239",
+    "title": "Протокол действий (сервер)",
+    "status": "in_progress",
+    "file": "0239-action-protocol.md",
+    "assignee": "agent:action-protocol"
+  },
+  {
+    "id": "0240",
+    "title": "Приложение исполняет действия",
+    "status": "in_progress",
+    "file": "0240-app-actions.md",
+    "assignee": "agent:app-actions"
   }
 ]
