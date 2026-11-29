@@ -1580,5 +1580,12 @@
     "status": "done",
     "file": "0244-cuda-backend-skeleton.md",
     "assignee": "agent:cuda-skeleton"
+  },
+  {
+    "id": "0245",
+    "title": "GDELTA: векторизация и Metal",
+    "status": "in_progress",
+    "file": "0245-gdelta-speed.md",
+    "assignee": "agent:gdelta-speed"
   }
 ]
