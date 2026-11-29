@@ -1559,5 +1559,12 @@
     "status": "done",
     "file": "0240-app-actions.md",
     "assignee": "agent:app-actions"
+  },
+  {
+    "id": "0242",
+    "title": "Плагины отдают действия (device mode)",
+    "status": "in_progress",
+    "file": "0242-plugins-actions.md",
+    "assignee": "agent:plugins-actions"
   }
 ]
