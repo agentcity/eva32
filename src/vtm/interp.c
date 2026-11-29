@@ -193,12 +193,22 @@ static int metal_defer_sync(void) {
 // 1 — инструкция читает/пишет тензор, который ещё не досчитан GPU.
 static int metal_defer_conflicts(const vtm_instr *in) {
     int i;
+    uint32_t k;
 
     if (!g_md || g_md->n == 0) return 0;
     for (i = 0; i < g_md->n; i++) {
         uint16_t d = g_md->dst[i];
         if (in->dst == d || in->a == d || in->b == d || in->c == d)
             return 1;
+        // GDELTA читает банк c..c+5 (состояние, v, beta, g, z, norm_w).
+        // Без этой проверки beta/g/z, только что поставленные в очередь
+        // Metal, читались бы нулями: TMV ещё не дописан, а GDELTA уже на
+        // CPU — на реальном Qwen3.5-4B это давало ровно нулевой выход (0243).
+        if (in->opcode == VTM_OP_GDELTA && in->c != VTM_NO_TENSOR) {
+            for (k = 1; k <= VTM_GDELTA_BANK_SIZE - 1u; k++) {
+                if ((uint32_t)in->c + k == (uint32_t)d) return 1;
+            }
+        }
     }
     return 0;
 }
@@ -357,6 +367,8 @@ static int metal_graph_eligible(vtm_t *m) {
             hd = x->n_elements / (uint32_t)heads;
             if (hd < 2u || (hd & 1u) || hd > 256u) return 0;
             if (m->tensors[in->dst].n_elements != x->n_elements) return 0;
+            // Частичное RoPE (0243) Metal-ядра не знают — CPU-путь.
+            if (in->flags & VTM_FLAG_ROPE_PARTIAL) return 0;
             break;
         }
         case VTM_OP_CPY:
@@ -2480,7 +2492,7 @@ static vtm_status op_rope(vtm_t *m, uint32_t ins, const vtm_instr *in) {
     vtm_status st;
     const vtm_tensor *x = need(m, in->a, ins, "a (x)", &st);
     const vtm_tensor *y;
-    int heads, head_dim, half, h, p;
+    int heads, head_dim, half, h, p, rotary;
     long long pos;
     int interleaved;
     double theta;
@@ -2502,15 +2514,38 @@ static vtm_status op_rope(vtm_t *m, uint32_t ins, const vtm_instr *in) {
     if (head_dim < 2 || (head_dim & 1))
         return fail(m, ins, VTM_E_SHAPE,
                     "ROPE: head_dim=%d должен быть чётным и >= 2", head_dim);
-    half = head_dim / 2;
+    // Частичное RoPE (Qwen3.5, 0243): поворачиваем первые `rotary_dim` dim
+    // головы, остальные копируем. Число берём из меты, а не из поля c:
+    // c — индекс тензора, и загрузчик вправе его проверять.
+    rotary = head_dim;
+    if ((in->flags & VTM_FLAG_ROPE_PARTIAL) != 0) {
+        rotary = (int)meta_number(m, "rotary_dim", (double)head_dim);
+        if (rotary < 2 || rotary > head_dim || (rotary & 1))
+            return fail(m, ins, VTM_E_ARG,
+                        "ROPE: rotary_dim=%d при head_dim=%d — нужно чётное "
+                        "2..head_dim", rotary, head_dim);
+    }
+    half = rotary / 2;
     pos = (long long)m->position + (long long)in->imm;
     theta = vtm_meta_rope_theta(m);
     if (!(theta > 0.0) || !isfinite(theta)) theta = VTM_DEFAULT_ROPE_THETA;
     interleaved = ((in->flags & VTM_FLAG_ROPE_INTERLEAVED) != 0)
                || (vtm_meta_rope_layout(m) == VTM_ROPE_LAYOUT_INTERLEAVED);
 
+    if (rotary < head_dim) {
+        // Неповёрнутый хвост головы — обычная копия (y может быть == x,
+        // тогда копировать нечего, но присваивание безопасно).
+        for (h = 0; h < heads; h++) {
+            size_t base = (size_t)h * (size_t)head_dim;
+
+            for (p = rotary; p < head_dim; p++)
+                y->f32[base + (size_t)p] = x->f32[base + (size_t)p];
+        }
+    }
     for (p = 0; p < half; p++) {
-        double inv = pow(theta, -2.0 * (double)p / (double)head_dim);
+        // HF считает частоты по rotary_dim (dim = head_dim·partial_factor),
+        // а не по полному head_dim: inv_freq = theta^(-2k/dim).
+        double inv = pow(theta, -2.0 * (double)p / (double)rotary);
         double angle = (double)pos * inv;
         double co = cos(angle);
         double si = sin(angle);
@@ -2524,6 +2559,78 @@ static vtm_status op_rope(vtm_t *m, uint32_t ins, const vtm_instr *in) {
             y->f32[i0] = (float)(x0 * co - x1 * si);
             y->f32[i1] = (float)(x1 * co + x0 * si);
         }
+    }
+    return VTM_OK;
+}
+
+// SIGM (0x14, 0243): поэлементный sigmoid; dst==a допустим.
+static vtm_status op_sigm(vtm_t *m, uint32_t ins, const vtm_instr *in) {
+    vtm_status st;
+    const vtm_tensor *x = need(m, in->a, ins, "a (x)", &st);
+    const vtm_tensor *y;
+    uint32_t i;
+
+    if (!x) return st;
+    y = need(m, in->dst, ins, "dst (y)", &st);
+    if (!y) return st;
+    if ((st = req_f32(m, x, ins, "a (x)")) != VTM_OK) return st;
+    if ((st = req_f32(m, y, ins, "dst (y)")) != VTM_OK) return st;
+    if ((st = same_count(m, x, y, ins, "dst (y)")) != VTM_OK) return st;
+    for (i = 0; i < x->n_elements; i++) {
+        double value = (double)x->f32[i];
+
+        // Стабильная форма: при больших |x| exp переполняется, но предел
+        // сигмоиды очевиден — не отдаём inf/nan.
+        if (value >= 0.0)
+            y->f32[i] = (float)(1.0 / (1.0 + exp(-value)));
+        else {
+            double e = exp(value);
+
+            y->f32[i] = (float)(e / (1.0 + e));
+        }
+    }
+    return VTM_OK;
+}
+
+// DTGT (0x15, 0243): g = A·softplus(a + dt_bias) — лог затухания Gated Delta
+// Net (Qwen3-Next/Qwen3.5). `A` — коэффициент затухания (≤ 0); в GGUF Qwen3.5
+// тензор `ssm_a` уже хранит −exp(A_log), так что формула из HF
+// (`-A_log.exp() * softplus(a + dt_bias)`) сводится к одному умножению:
+// повторная exp() здесь была бы ошибкой на реальных весах (проверено на
+// ssm_a Qwen3.5-4B: все 768 значений отрицательны, до −74.6).
+// a, b, c и dst — векторы длины Hv.
+static vtm_status op_dtgt(vtm_t *m, uint32_t ins, const vtm_instr *in) {
+    vtm_status st;
+    const vtm_tensor *a = need(m, in->a, ins, "a (a)", &st);
+    const vtm_tensor *alog;
+    const vtm_tensor *dt;
+    const vtm_tensor *y;
+    uint32_t i;
+
+    if (!a) return st;
+    alog = need(m, in->b, ins, "b (A_log)", &st);
+    if (!alog) return st;
+    dt = need(m, in->c, ins, "c (dt_bias)", &st);
+    if (!dt) return st;
+    y = need(m, in->dst, ins, "dst (g)", &st);
+    if (!y) return st;
+    if ((st = req_f32(m, a, ins, "a (a)")) != VTM_OK) return st;
+    if ((st = req_f32(m, alog, ins, "b (A_log)")) != VTM_OK) return st;
+    if ((st = req_f32(m, dt, ins, "c (dt_bias)")) != VTM_OK) return st;
+    if ((st = req_f32(m, y, ins, "dst (g)")) != VTM_OK) return st;
+    if ((st = same_count(m, a, alog, ins, "b (A_log)")) != VTM_OK) return st;
+    if ((st = same_count(m, a, dt, ins, "c (dt_bias)")) != VTM_OK) return st;
+    if ((st = same_count(m, a, y, ins, "dst (g)")) != VTM_OK) return st;
+    for (i = 0; i < a->n_elements; i++) {
+        double z = (double)a->f32[i] + (double)dt->f32[i];
+        double sp;
+
+        // softplus(z) = log1p(exp(z)); при z > 30 exp(z) огромен, но
+        // softplus(z) ≈ z + exp(−z) — считаем устойчиво.
+        if (z > 30.0) sp = z + exp(-z);
+        else if (z < -30.0) sp = exp(z);
+        else sp = log1p(exp(z));
+        y->f32[i] = (float)((double)alog->f32[i] * sp);
     }
     return VTM_OK;
 }
@@ -3229,8 +3336,9 @@ static vtm_status op_gdelta(vtm_t *m, uint32_t ins, const vtm_instr *in) {
     vtm_status st;
     uint32_t bank = in->c;
     const vtm_tensor *state, *v, *beta_t, *g_t, *z_t, *norm_t, *q, *k, *out;
-    int n_k_heads, key_dim, n_v_heads, value_dim, group, kh, h, dk, dv;
+    int n_k_heads, key_dim, n_v_heads, value_dim, group, kh, h, gidx, dk, dv;
     double eps, alpha, beta_head, inverse;
+    int group_major, scale_q;
     size_t state_base, scratch_len;
     double *scratch = NULL, *qhat, *khat, *u, *gamma;
 
@@ -3349,13 +3457,23 @@ static vtm_status op_gdelta(vtm_t *m, uint32_t ins, const vtm_instr *in) {
 
     eps = (double)in->imm / 1e6;
     group = n_v_heads / n_k_heads;
+    // Раскладка value-голов: HF (0176) — head-major, h = kh·group + g;
+    // GGUF Qwen3.5 (0243) — group-major, h = g·Hk + kh (флаг 0x01).
+    group_major = (in->flags & VTM_GDELTA_FLAG_GROUP_MAJOR) != 0;
+    scale_q = (in->flags & VTM_GDELTA_FLAG_SCALE_Q) != 0;
     for (kh = 0; kh < n_k_heads; kh++) {
         size_t key_base = (size_t)kh * (size_t)key_dim;
 
         // Нормировка одна на key-голову: все её value-головы видят тот же k̂.
         gd_l2_row(q->f32 + key_base, key_dim, eps, qhat);
+        if (scale_q) {
+            double qs = 1.0 / sqrt((double)key_dim);
+
+            for (dk = 0; dk < key_dim; dk++) qhat[dk] *= qs;
+        }
         gd_l2_row(k->f32 + key_base, key_dim, eps, khat);
-        for (h = kh * group; h < (kh + 1) * group; h++) {
+        for (gidx = 0; gidx < group; gidx++) {
+            h = group_major ? (gidx * n_k_heads + kh) : (kh * group + gidx);
             alpha = exp((double)g_t->f32[h]);
             beta_head = gd_sigmoid((double)beta_t->f32[h]);
             state_base = (size_t)h * (size_t)key_dim * (size_t)value_dim;
@@ -6680,6 +6798,10 @@ static vtm_status batch_op_one(vtm_t *m, uint32_t i, const vtm_instr *in) {
         return op_cpy(m, i, in);
     case VTM_OP_SCAL:
         return op_scal(m, i, in);
+    case VTM_OP_SIGM:
+        return op_sigm(m, i, in);
+    case VTM_OP_DTGT:
+        return op_dtgt(m, i, in);
     default:
         return fail(m, i, VTM_E_OPCODE, "неизвестный opcode 0x%02x",
                     (unsigned)in->opcode);
@@ -7150,6 +7272,12 @@ restart:
             break;
         case VTM_OP_GDELTA:
             st = op_gdelta(m, i, in);
+            break;
+        case VTM_OP_SIGM:
+            st = op_sigm(m, i, in);
+            break;
+        case VTM_OP_DTGT:
+            st = op_dtgt(m, i, in);
             break;
         case VTM_OP_HALT:
             m->halted = 1;

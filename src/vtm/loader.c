@@ -209,6 +209,8 @@ const char *vtm_op_name(uint8_t opcode) {
     case VTM_OP_RMSH: return "RMSH";
     case VTM_OP_CONV4: return "CONV4";
     case VTM_OP_GDELTA: return "GDELTA";
+    case VTM_OP_SIGM: return "SIGM";
+    case VTM_OP_DTGT: return "DTGT";
     default:          return "?";
     }
 }
@@ -2041,7 +2043,9 @@ static vtm_t *load_core(const void *data, size_t size, int can_reference,
             || (in->opcode > VTM_OP_HALT && in->opcode != VTM_OP_MOE
                 && in->opcode != VTM_OP_RMSH
                 && in->opcode != VTM_OP_CONV4
-                && in->opcode != VTM_OP_GDELTA))
+                && in->opcode != VTM_OP_GDELTA
+                && in->opcode != VTM_OP_SIGM
+                && in->opcode != VTM_OP_DTGT))
             FAIL(VTM_E_OPCODE, "инструкция %u: неизвестный opcode 0x%02x",
                  i, (unsigned)in->opcode);
         if ((in->dst != VTM_NO_TENSOR && in->dst >= n_tensors) ||

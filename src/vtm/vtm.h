@@ -362,12 +362,36 @@ typedef enum {
     //        c+5 — norm_w [Dv].
     //      a — q [Hk, Dk], b — k [Hk, Dk], dst — y [Hv, Dv];
     //      imm — eps×1e6 (0 — без эпсилона).
-    VTM_OP_GDELTA = 0x13
+    VTM_OP_GDELTA = 0x13,
+    // SIGM (задача 0243): поэлементный sigmoid, dst может совпадать с a.
+    //      Нужен выходному гейту полного внимания Qwen3.5 (attn_output_gate):
+    //      y = sigmoid(gate), затем MUL с выходом ATTN.
+    //      a — x, dst — y; формы совпадают.
+    VTM_OP_SIGM = 0x14,
+    // DTGT (задача 0243): лог затухания Gated Delta Net из проекции `a`:
+    //        g[h] = A[h] · softplus(a[h] + dt_bias[h]).
+    //      `A` — коэффициент затухания (≤ 0): в GGUF Qwen3.5 тензор `ssm_a`
+    //      уже хранит −exp(A_log), поэтому формула HF — одно умножение.
+    //      Отдельный опкод нужен потому, что softplus не выражается
+    //      имеющимися SILU/MUL/ADD/SCAL, а g зависит от токена.
+    //      a — a [Hv], b — A [Hv] (fp32, ssm_a из GGUF), c — dt_bias [Hv]
+    //      (fp32), dst — g [Hv]; imm — 0.
+    VTM_OP_DTGT = 0x15
 } vtm_opcode;
 
 // Флаг MOE: не нормировать веса top-k на единицу (Qwen3 norm_topk_prob=true —
 // умолчание, флаг НЕ выставлен). Флаг нужен моделям без нормировки (Mixtral).
 #define VTM_MOE_FLAG_NO_RENORM 0x01u
+// Флаг GDELTA (0243): value-головы идут в group-major порядке (h = g·Hk+kh),
+// как их хранит GGUF Qwen3.5 (`ssm_a`, `ssm_beta`, `attn_gate`, v-строки
+// qkv, столбцы `ssm_out` и каналы conv1d — одна и та же перестановка,
+// проверено сверкой с safetensors). Без флага — head-major HF (0176).
+#define VTM_GDELTA_FLAG_GROUP_MAJOR 0x01u
+// Флаг GDELTA (0243): после L2-нормировки умножить q̂ на 1/√Dk, как ядро
+// delta-rule в HF (`query = l2norm(query) * query.shape[-1]**-0.5`). Множитель
+// до L2 сокращается, поэтому он обязан быть внутри опкода; на масштаб выхода
+// влияет только через eps выходного RMSNorm, но при rms(o)~1e-4 — в разы.
+#define VTM_GDELTA_FLAG_SCALE_Q 0x02u
 
 // Ядро причинной свёртки CONV4 (Qwen3.5 `linear_conv_kernel_dim`) и размер
 // банка GDELTA (`c`..`c+5`). Это часть ABI инструкций 0x12/0x13, а не
@@ -462,6 +486,9 @@ typedef enum {
 #define VTM_FLAG_INPLACE         0x02u  // подсказка: dst может совпадать с a
 #define VTM_FLAG_EMB_INPUT       0x01u  // EMB: взять токен из vtm_set_token()
 #define VTM_FLAG_ROPE_INTERLEAVED 0x02u // ROPE: пары (2i, 2i+1), иначе половинки
+// ROPE: повернуть только первые `rotary_dim` dim головы (мета), остальные
+// скопировать. Qwen3.5: partial_rotary_factor=0.25 при head_dim=256 → 64.
+#define VTM_FLAG_ROPE_PARTIAL     0x04u
 // TMV: поле a задано в транспонированном виде [cols, rows] (например,
 // lm_head = Eᵀ при tied_embeddings хранится как [hidden, vocab]).
 #define VTM_FLAG_TMV_TRANSPOSED  0x04u

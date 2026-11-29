@@ -268,6 +268,8 @@ VTM_SEARCH_DIRS: tuple[str, ...] = ("runs", "export")
 PREFERRED_VTM_ORDER: tuple[str, ...] = (
     "runs/q4/4b-q4k.vtm",
     "runs/q4/3b-q4k.vtm",
+    # Гибрид Qwen3.5 (0243): 3 линейных слоя Gated Delta на 1 полный.
+    "runs/q4/qwen35-4b-q4k.vtm",
     "runs/q4/qwen3-30b-a3b.vtm",
 )
 #: Токенизатор-заглушка: фикстура BPE (287) совпадает с ``runs/tiny``.

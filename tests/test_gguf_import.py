@@ -362,6 +362,149 @@ def build_tiny_qwen3(path: Path, *, hidden: int = 16, heads: int = 4,
     return builder.write(path)
 
 
+HYBRID = {
+    "hidden": 16,
+    "heads": 4,
+    "kv_heads": 2,
+    "head_dim": 8,
+    "intermediate": 32,
+    "vocab": 32,
+    "layers": 4,
+    "interval": 4,
+    "key_heads": 2,
+    "value_heads": 4,
+    "key_head_dim": 4,
+    "value_head_dim": 4,
+    "conv_kernel": 4,
+    "rotary_dim": 4,
+}
+
+
+def build_tiny_qwen35(path: Path, **overrides) -> Path:
+    """Крошечный Qwen3.5-гибрид: 3 линейных слоя + 1 полный (0243).
+
+    Раскладка та же, что у настоящего 4B (только в миниатюре): слитая
+    `attn_qkv` шириной `2·key_dim + value_dim`, `attn_gate` = z, `ssm_*`,
+    полный слой с `attn_q` двойной ширины (выходной гейт) и QK-norm.
+    """
+    import random
+
+    opts = dict(HYBRID)
+    opts.update(overrides)
+    hidden = opts["hidden"]
+    heads, head_dim = opts["heads"], opts["head_dim"]
+    kv_heads = opts["kv_heads"]
+    inter, vocab, layers = opts["intermediate"], opts["vocab"], opts["layers"]
+    n_key, n_val = opts["key_heads"], opts["value_heads"]
+    kd, vd = opts["key_head_dim"], opts["value_head_dim"]
+    key_dim, value_dim = n_key * kd, n_val * vd
+    conv_dim = 2 * key_dim + value_dim
+    q_dim = heads * head_dim
+    kv_dim = kv_heads * head_dim
+
+    rng = random.Random(23)
+    builder = GgufBuilder()
+    builder.add_metadata("general.architecture", "qwen35")
+    builder.add_metadata("general.name", "Tiny Qwen3.5 hybrid")
+    builder.add_metadata("qwen35.block_count", layers)
+    builder.add_metadata("qwen35.embedding_length", hidden)
+    builder.add_metadata("qwen35.attention.head_count", heads)
+    builder.add_metadata("qwen35.attention.head_count_kv", kv_heads)
+    builder.add_metadata("qwen35.attention.key_length", head_dim)
+    builder.add_metadata("qwen35.feed_forward_length", inter)
+    builder.add_metadata("qwen35.context_length", 64)
+    builder.add_metadata("qwen35.rope.freq_base", 10_000_000.0)
+    builder.add_metadata("qwen35.rope.dimension_count", opts["rotary_dim"])
+    builder.add_metadata("qwen35.rope.dimension_sections", [1, 1, 1])
+    builder.add_metadata("qwen35.full_attention_interval", opts["interval"])
+    builder.add_metadata("qwen35.attention.layer_norm_rms_epsilon", 1e-6)
+    builder.add_metadata("qwen35.ssm.conv_kernel", opts["conv_kernel"])
+    builder.add_metadata("qwen35.ssm.group_count", n_key)
+    builder.add_metadata("qwen35.ssm.inner_size", value_dim)
+    builder.add_metadata("qwen35.ssm.state_size", kd)
+    builder.add_metadata("qwen35.ssm.time_step_rank", n_val)
+    builder.add_metadata_strings(
+        "tokenizer.ggml.tokens", [f"t{index}" for index in range(vocab)]
+    )
+
+    def rand(n: int, scale: float = 0.05):
+        return [rng.uniform(-scale, scale) for _ in range(n)]
+
+    builder.add_f32("token_embd.weight", (hidden, vocab), rand(hidden * vocab, 0.2))
+    builder.add_f32("output_norm.weight", (hidden,), [1.0] * hidden)
+    for layer in range(layers):
+        prefix = f"blk.{layer}."
+        full = (layer + 1) % opts["interval"] == 0
+        builder.add_f32(f"{prefix}attn_norm.weight", (hidden,), [1.0] * hidden)
+        builder.add_f32(
+            f"{prefix}post_attention_norm.weight", (hidden,), [1.0] * hidden
+        )
+        if full:
+            builder.add_f32(
+                f"{prefix}attn_q.weight", (hidden, 2 * q_dim),
+                rand(hidden * 2 * q_dim),
+            )
+            builder.add_f32(
+                f"{prefix}attn_q_norm.weight", (head_dim,), [1.0] * head_dim
+            )
+            builder.add_f32(
+                f"{prefix}attn_k_norm.weight", (head_dim,), [1.0] * head_dim
+            )
+            builder.add_f32(
+                f"{prefix}attn_k.weight", (hidden, kv_dim), rand(hidden * kv_dim)
+            )
+            builder.add_f32(
+                f"{prefix}attn_v.weight", (hidden, kv_dim), rand(hidden * kv_dim)
+            )
+            builder.add_f32(
+                f"{prefix}attn_output.weight", (q_dim, hidden),
+                rand(q_dim * hidden),
+            )
+        else:
+            builder.add_f32(
+                f"{prefix}attn_qkv.weight", (hidden, conv_dim),
+                rand(hidden * conv_dim),
+            )
+            builder.add_f32(
+                f"{prefix}attn_gate.weight", (hidden, value_dim),
+                rand(hidden * value_dim),
+            )
+            builder.add_f32(
+                f"{prefix}ssm_conv1d.weight", (opts["conv_kernel"], conv_dim),
+                [rng.uniform(-0.3, 0.3) for _ in range(opts["conv_kernel"] * conv_dim)],
+            )
+            # ssm_a в GGUF — уже −exp(A_log), то есть отрицательный.
+            builder.add_f32(
+                f"{prefix}ssm_a", (n_val,),
+                [-rng.uniform(0.01, 4.0) for _ in range(n_val)],
+            )
+            builder.add_f32(
+                f"{prefix}ssm_dt.bias", (n_val,),
+                [rng.uniform(-1.0, 1.0) for _ in range(n_val)],
+            )
+            builder.add_f32(f"{prefix}ssm_norm.weight", (vd,), [1.0] * vd)
+            builder.add_f32(
+                f"{prefix}ssm_alpha.weight", (hidden, n_val), rand(hidden * n_val)
+            )
+            builder.add_f32(
+                f"{prefix}ssm_beta.weight", (hidden, n_val), rand(hidden * n_val)
+            )
+            builder.add_f32(
+                f"{prefix}ssm_out.weight", (value_dim, hidden),
+                rand(value_dim * hidden),
+            )
+        builder.add_f32(
+            f"{prefix}ffn_gate.weight", (hidden, inter), rand(hidden * inter)
+        )
+        builder.add_f32(
+            f"{prefix}ffn_up.weight", (hidden, inter), rand(hidden * inter)
+        )
+        builder.add_f32(
+            f"{prefix}ffn_down.weight", (inter, hidden), rand(inter * hidden)
+        )
+    return builder.write(path)
+
+
 class GgufTestBase(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory(prefix="gguf-import-")
@@ -541,6 +684,54 @@ class DequantTests(GgufTestBase):
         # Под-блок 1..7: scale/min 0 -> 0.
         self.assertEqual(values[32:], [0.0] * 224)
 
+    def test_q5_k_layout(self) -> None:
+        # d=1, dmin=0, все scale=1/min=0. qs: низ j, верх j+1 (как Q4_K).
+        # qh=0xAA: бит s байта k — старший бит значения k под-блока s.
+        # 0xAA = 0b10101010, поэтому +16 получают нечётные под-блоки (1,3,5,7).
+        scales = bytes([1, 1, 1, 1, 0, 0, 0, 0, 1, 1, 1, 1])
+        qs = bytes(
+            (index & 0x0F) | (((index + 1) & 0x0F) << 4)
+            for index in range(128)
+        )
+        qh = bytes([0xAA] * 32)
+        raw = struct.pack("<ee", 1.0, 0.0) + scales + qh + qs
+        values = self._values(13, (256,), raw)
+        expected: list[float] = []
+        for sub in range(8):
+            chunk = qs[(sub // 2) * 32: (sub // 2) * 32 + 32]
+            for k in range(32):
+                base = chunk[k] & 0x0F if sub % 2 == 0 else chunk[k] >> 4
+                expected.append(float(base + (16 if sub % 2 else 0)))
+        self.assertEqual(values, expected)
+
+    def test_q5_k_high_bit_is_transposed(self) -> None:
+        # qh[4] = 0xFF: биты всех 8 под-блоков у значения k=4 — старший бит
+        # есть только у 4-го значения каждого под-блока (позиции 4, 36, 68…).
+        # Если бит привязан к значению «подряд» (n % 8), это поймается.
+        scales = bytes([1, 1, 1, 1, 0, 0, 0, 0, 1, 1, 1, 1])
+        qs = bytes([0x00] * 128)
+        qh = bytearray(32)
+        qh[4] = 0xFF
+        raw = struct.pack("<ee", 1.0, 0.0) + scales + bytes(qh) + qs
+        values = self._values(13, (256,), raw)
+        expected = [
+            16.0 if position % 32 == 4 else 0.0 for position in range(256)
+        ]
+        self.assertEqual(values, expected)
+
+    def test_q5_k_min_and_scale(self) -> None:
+        # d=2, dmin=0.5; под-блок 0: scale=3, min=4; qh=0 — 5-й бит не влияет.
+        scales = bytearray(12)
+        scales[0] = 3
+        scales[4] = 4
+        raw = (
+            struct.pack("<ee", 2.0, 0.5) + bytes(scales)
+            + bytes(32) + bytes(128)
+        )
+        values = self._values(13, (256,), raw)
+        self.assertEqual(values[:32], [-2.0] * 32)
+        self.assertEqual(values[32:], [0.0] * 224)
+
     def test_q6_k_layout(self) -> None:
         # d=1, все 16 масштабов 1. ql=0x21, qh=0xE4:
         # q1 = 1 | (0<<4) = 1, q2 = 1 | (1<<4) = 17,
@@ -582,17 +773,17 @@ class ValidationTests(GgufTestBase):
         builder.add_metadata("qwen2.feed_forward_length", 64)
         builder.add_metadata("qwen2.attention.key_length", 8)
         builder.add_f32("token_embd.weight", (32, 64), [0.0] * (32 * 64))
-        builder.add_tensor("blk.0.ffn_up.weight", (32, 32), 13, bytes(576))
-        path = builder.write(self.tmp / "q5.gguf")
+        builder.add_tensor("blk.0.ffn_up.weight", (32, 32), 11, bytes(576))
+        path = builder.write(self.tmp / "q3.gguf")
         with self.assertRaises(gi.GgufError) as ctx:
             gi.read_gguf(path).tensor("blk.0.ffn_up.weight").n_bytes
-        self.assertIn("Q5_K (13)", str(ctx.exception))
+        self.assertIn("Q3_K (11)", str(ctx.exception))
 
         out = self.tmp / "out"
         with self.assertRaises(gi.GgufError) as ctx:
             gi.import_gguf(path, out)
         message = str(ctx.exception)
-        self.assertIn("Q5_K (13)", message)
+        self.assertIn("Q3_K (11)", message)
         self.assertIn("blk.0.ffn_up.weight", message)
         self.assertIn("неподдерживаемые типы", message)
         self.assertFalse((out / "manifest.json").exists())
@@ -1008,6 +1199,135 @@ def _kinds5_supported() -> bool:
         and hasattr(vtm_ref, "decode_q4_segment_ex")
         and hasattr(vtm_ref.Tensor, "q4")
     )
+
+
+class HybridImportTests(GgufTestBase):
+    """Гибрид Qwen3.5: расписание слоёв, срезы слитых матриц, GDELTA (0243)."""
+
+    def tiny(self, **kwargs) -> Path:
+        return build_tiny_qwen35(self.tmp / "tiny35.gguf", **kwargs)
+
+    def test_config_hybrid_schedule(self) -> None:
+        cfg = gi.infer_config(gi.read_gguf(self.tiny()))
+        self.assertEqual(cfg.architecture, "qwen35")
+        self.assertTrue(cfg.is_hybrid)
+        self.assertEqual(
+            cfg.layer_types,
+            ("linear_attention", "linear_attention", "linear_attention",
+             "full_attention"),
+        )
+        self.assertEqual(cfg.layer_type(0), "linear_attention")
+        self.assertEqual(cfg.layer_type(3), "full_attention")
+        # Выходной гейт и частичное RoPE из GGUF-меты, а не из config.json.
+        self.assertTrue(cfg.attn_output_gate)
+        self.assertEqual(cfg.rotary_dim, 4)
+        self.assertEqual(cfg.rope_layout, "half")
+        self.assertEqual(cfg.linear_conv_kernel, 4)
+        self.assertEqual(cfg.linear_key_dim, 8)
+        self.assertEqual(cfg.linear_value_dim, 16)
+        self.assertEqual(cfg.conv_dim, 32)
+
+    def test_plan_splits_fused_tensors(self) -> None:
+        gguf = gi.read_gguf(self.tiny())
+        cfg = gi.infer_config(gguf)
+        plans = gi.plan_import(gguf, cfg, fmt="q4", embed_mode="int8")
+        layer0 = {plan.key: plan for plan in plans if plan.layer == 0}
+        # attn_qkv (8192-подобная) разрезана на q/k/v по строкам.
+        self.assertEqual(layer0["q_proj"].shape, (cfg.linear_key_dim, cfg.hidden))
+        self.assertEqual(layer0["k_proj"].value_start, cfg.linear_key_dim * cfg.hidden)
+        self.assertEqual(
+            layer0["v_proj"].value_start,
+            2 * cfg.linear_key_dim * cfg.hidden,
+        )
+        self.assertEqual(layer0["q_proj"].gguf_name, "blk.0.attn_qkv.weight")
+        self.assertEqual(layer0["v_proj"].shape, (cfg.linear_value_dim, cfg.hidden))
+        # ssm_conv1d (ядро, каналы) режется по каналам; строка — 4 значения.
+        self.assertEqual(layer0["conv_q"].shape, (cfg.linear_key_dim, 4))
+        self.assertEqual(layer0["conv_q"].byte_start, 0)
+        self.assertEqual(layer0["conv_k"].byte_start, cfg.linear_key_dim * 4 * 4)
+        self.assertEqual(
+            layer0["conv_v"].byte_start, 2 * cfg.linear_key_dim * 4 * 4
+        )
+        self.assertEqual(layer0["conv_v"].shape, (cfg.linear_value_dim, 4))
+        # Мелкие проекции beta/a — fp32: на 32 головах переквантование в Q4
+        # стоило бы битов, а байтов почти не экономит.
+        self.assertEqual(layer0["a_proj"].target, "f32")
+        self.assertEqual(layer0["beta_proj"].target, "f32")
+        self.assertEqual(layer0["a_log"].target, "f32")
+        self.assertEqual(layer0["conv_q"].target, "f32")
+        # Полный слой: attn_q двойной ширины разрезана на q_proj + attn_gate.
+        layer3 = {plan.key: plan for plan in plans if plan.layer == 3}
+        self.assertEqual(layer3["q_proj"].shape, (cfg.q_dim, cfg.hidden))
+        self.assertEqual(layer3["q_proj"].value_start, 0)
+        self.assertEqual(layer3["attn_gate"].shape, (cfg.q_dim, cfg.hidden))
+        # HF режет q_proj по головам: [q|gate] у каждой головы, поэтому
+        # срез — не сплошной диапазон, а 256-строчные куски (0243).
+        self.assertEqual(
+            layer3["q_proj"].row_chunks,
+            tuple((h * 2 * cfg.head_dim, cfg.head_dim)
+                  for h in range(cfg.n_heads)),
+        )
+        self.assertEqual(
+            layer3["attn_gate"].row_chunks,
+            tuple((h * 2 * cfg.head_dim + cfg.head_dim, cfg.head_dim)
+                  for h in range(cfg.n_heads)),
+        )
+        self.assertEqual(layer3["attn_gate"].value_start, 0)
+        self.assertEqual(layer3["attn_gate"].gguf_name, "blk.3.attn_q.weight")
+        # Полный слой не тащит ssm-тензоры, линейный — q_norm/k_norm.
+        layer3_keys = {plan.key for plan in plans if plan.layer == 3}
+        self.assertNotIn("a_log", layer3_keys)
+        self.assertNotIn("conv_q", layer3_keys)
+        layer0_keys = {plan.key for plan in plans if plan.layer == 0}
+        self.assertNotIn("q_norm", layer0_keys)
+
+    def test_import_and_compile_run(self) -> None:
+        source = self.tiny()
+        out = self.tmp / "out"
+        result = gi.import_gguf(source, out, fmt="q4")
+        manifest = json.loads(result.manifest_path.read_text(encoding="utf-8"))
+        arch = manifest["architecture"]
+        self.assertEqual(arch["layer_types"][3], "full_attention")
+        self.assertTrue(arch["attn_output_gate"])
+        self.assertEqual(arch["linear_num_value_heads"], 4)
+        names = {entry["name"] for entry in manifest["tensors"]}
+        names |= {entry["name"] for entry in manifest["non_ternary"]["tensors"]}
+        # Имена — как у HF-раскладки, но со срезами:
+        self.assertIn("model.layers.0.linear_attn.q_proj.weight", names)
+        self.assertIn("model.layers.0.linear_attn.conv_v.weight", names)
+        self.assertIn("model.layers.3.self_attn.attn_gate.weight", names)
+        self.assertIn("model.layers.0.linear_attn.A_log", names)
+
+        vtm = vtm_compile.compile_model(str(result.manifest_path))
+        model_path = out / "model.vtm"
+        vtm_ref.write_vtm(
+            str(model_path), vtm.tensors, vtm.program, vtm.meta
+        )
+        executed = vtm_ref.execute(str(model_path), tokens=[1, 2], max_new=1)
+        logits = executed.logits
+        self.assertIsNotNone(logits)
+        self.assertEqual(len(logits), HYBRID["vocab"])
+        self.assertTrue(all(math.isfinite(value) for value in logits))
+        self.assertEqual(len(executed.tokens), 3)
+
+        if os.access(VTM_BIN, os.X_OK):
+            proc = subprocess.run(
+                [VTM_BIN, "run", str(model_path), "--tokens", "1,2",
+                 "--max-new", "1"],
+                capture_output=True, text=True, timeout=180,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+
+    def test_hybrid_needs_interval_metadata(self) -> None:
+        # Расписание без full_attention_interval не угадывается: берётся 4,
+        # как в config.json Qwen3.5.
+        source = build_tiny_qwen35(self.tmp / "nointerval.gguf")
+        cfg = gi.infer_config(gi.read_gguf(source))
+        self.assertEqual(
+            [index for index in range(cfg.n_layers)
+             if cfg.layer_type(index) == "full_attention"],
+            [3],
+        )
 
 
 class Kind5ContainerTests(GgufTestBase):

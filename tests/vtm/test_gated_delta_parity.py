@@ -254,6 +254,11 @@ class _GatedParityCase(unittest.TestCase):
                 "-I", str(VTM_INCLUDE),
                 "-o", str(cls.probe), str(source),
                 str(VTM_LIB), "-lm", "-lpthread",
+                # libvtm.a на macOS собрана с Metal: без фреймворков линковка
+                # падает на символах backend_metal.o и весь паритет молча
+                # пропускается (задача 0243 заметила это на гибриде).
+                *(["-framework", "Metal", "-framework", "Foundation"]
+                  if sys.platform == "darwin" else []),
             ],
             capture_output=True, text=True,
         )

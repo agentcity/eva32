@@ -1570,7 +1570,7 @@
   {
     "id": "0243",
     "title": "Импорт гибрида Qwen3.5-4B",
-    "status": "in_progress",
+    "status": "done",
     "file": "0243-qwen35-hybrid-import.md",
     "assignee": "agent:hybrid-import"
   },

@@ -154,6 +154,7 @@ import array
 import dataclasses
 import hashlib
 import json
+import math
 import mmap
 import os
 import random
@@ -215,6 +216,21 @@ class LayerConfig:
     context_len: int = 8
     block_size: int = vtm_ref.SCALE_BLOCK
     scale_dtype: str = "float32"
+    # --- гибрид Qwen3.5 (0243) ------------------------------------------
+    #: Выходной гейт полного внимания: q_proj вдвое шире q_dim, вторая
+    #: половина — sigmoid-гейт на выход внимания.
+    attn_output_gate: bool = False
+    #: Частичное RoPE: сколько первых dim головы поворачивать (0 — все).
+    rotary_dim: int = 0
+    #: Gated Delta Net: ядро причинной свёртки (CONV4 — 4) и головы.
+    linear_conv_kernel: int = 4
+    linear_n_key_heads: int = 0
+    linear_n_value_heads: int = 0
+    linear_key_head_dim: int = 0
+    linear_value_head_dim: int = 0
+    #: Раскладка value-голов в контейнере: "head_major" (HF/0176) или
+    #: "group_major" (GGUF Qwen3.5, 0243). Влияет только на флаг GDELTA.
+    linear_head_layout: str = "head_major"
 
     def __post_init__(self) -> None:
         for name in ("hidden", "n_heads", "n_kv_heads", "head_dim", "intermediate", "context_len"):
@@ -239,6 +255,52 @@ class LayerConfig:
             )
         if self.scale_dtype not in ("float32", "float16"):
             raise ValueError(f"scale_dtype={self.scale_dtype!r}")
+        if self.rotary_dim:
+            if self.rotary_dim > self.head_dim or self.rotary_dim % 2:
+                raise ValueError(
+                    f"rotary_dim={self.rotary_dim} при head_dim={self.head_dim}: "
+                    "нужно чётное и не больше head_dim"
+                )
+        if self.attn_output_gate and self.head_dim <= 0:
+            raise ValueError("attn_output_gate без head_dim")
+        if self.linear_n_key_heads or self.linear_n_value_heads:
+            for name in ("linear_n_key_heads", "linear_n_value_heads",
+                         "linear_key_head_dim", "linear_value_head_dim"):
+                value = int(getattr(self, name))
+                if value <= 0:
+                    raise ValueError(f"гибрид: {name}={value}")
+                setattr(self, name, value)
+            if self.linear_n_value_heads % self.linear_n_key_heads:
+                raise ValueError(
+                    f"гибрид: {self.linear_n_value_heads} value-голов не "
+                    f"делятся на {self.linear_n_key_heads} key-голов"
+                )
+            if self.linear_conv_kernel != 4:
+                raise ValueError(
+                    f"гибрид: linear_conv_kernel={self.linear_conv_kernel}, "
+                    "в ВТМ есть только CONV4 (ядро 4)"
+                )
+            if self.linear_head_layout not in ("head_major", "group_major"):
+                raise ValueError(
+                    f"linear_head_layout={self.linear_head_layout!r}, "
+                    "допустимо head_major|group_major"
+                )
+
+    @property
+    def is_linear(self) -> bool:
+        return self.linear_n_key_heads > 0
+
+    @property
+    def linear_key_dim(self) -> int:
+        return self.linear_n_key_heads * self.linear_key_head_dim
+
+    @property
+    def linear_value_dim(self) -> int:
+        return self.linear_n_value_heads * self.linear_value_head_dim
+
+    @property
+    def conv_dim(self) -> int:
+        return 2 * self.linear_key_dim + self.linear_value_dim
 
     @property
     def q_dim(self) -> int:
@@ -283,6 +345,20 @@ class ModelConfig(LayerConfig):
     #: Общий эксперт (Qwen2-MoE: shared_expert): плотный FFN, прибавляется к
     #: residual рядом с суммой экспертов. 0 — общего эксперта нет (Qwen3).
     shared_inter: int = 0
+    #: Расписание гибрида Qwen3.5: "linear_attention" | "full_attention" на
+    #: слой. Пусто — все слои полного внимания (плотные Qwen2/3).
+    layer_types: tuple[str, ...] = ()
+
+    def layer_type(self, index: int) -> str:
+        if not self.layer_types:
+            return "full_attention"
+        return self.layer_types[index]
+
+    @property
+    def is_hybrid(self) -> bool:
+        return bool(self.layer_types) and any(
+            kind == "linear_attention" for kind in self.layer_types
+        )
 
     def __post_init__(self) -> None:
         super().__post_init__()
@@ -316,6 +392,23 @@ class ModelConfig(LayerConfig):
                 "tied-таблица хранится как fp32-эмбеддинг, а TMV ждёт триты; "
                 "тритовые эмбеддинги идут через EMB + MM (embed_quant='trit')"
             )
+        if self.layer_types:
+            if len(self.layer_types) != self.n_layers:
+                raise ValueError(
+                    f"layer_types: {len(self.layer_types)} записей, а слоёв "
+                    f"{self.n_layers}"
+                )
+            for index, kind in enumerate(self.layer_types):
+                if kind not in ("linear_attention", "full_attention"):
+                    raise ValueError(
+                        f"layer_types[{index}]={kind!r}, допустимо "
+                        "linear_attention|full_attention"
+                    )
+            if self.is_hybrid and not self.is_linear:
+                raise ValueError(
+                    "layer_types содержит linear_attention, а параметры "
+                    "linear_* не заданы"
+                )
         # lm_head='q4' при tied — не противоречие: отдельной матрицы нет,
         # MM читает таблицу словаря (так пишет манифест импорт GGUF 0153).
 
@@ -596,12 +689,189 @@ def add_bias(
 # ---------------------------------------------------------------------------
 
 
+def _compile_dense_ffn(
+    g: Graph, cfg: LayerConfig, w: dict[str, Any], prefix: str, x: int
+) -> None:
+    """FFN (SwiGLU) в residual `x` — общий хвост плотного и гибридного слоя."""
+    hidden = cfg.hidden
+    inter = cfg.intermediate
+    h2 = g.act(f"{prefix}.h2", (hidden,))
+    norm2 = vector_tensor(g, f"{prefix}.norm2.w", (hidden,), w.get("norm2"))
+    g.emit(Op.RMSN, dst=h2, a=x, b=norm2, imm=cfg.eps_imm)
+
+    gate = g.act(f"{prefix}.gate", (inter,))
+    up = g.act(f"{prefix}.up", (inter,))
+    gate_w = matrix_tensor(g, f"{prefix}.gate_proj.w", inter, hidden, w.get("gate_proj"))
+    up_w = matrix_tensor(g, f"{prefix}.up_proj.w", inter, hidden, w.get("up_proj"))
+    g.emit(Op.TMV, dst=gate, a=gate_w, b=h2)
+    g.emit(Op.TMV, dst=up, a=up_w, b=h2)
+    add_bias(g, gate, (inter,), w.get("gate_bias"), f"{prefix}.gate_bias")
+    add_bias(g, up, (inter,), w.get("up_bias"), f"{prefix}.up_bias")
+    g.emit(Op.SILU, dst=gate, a=gate)
+
+    mul = g.act(f"{prefix}.mul", (inter,))
+    g.emit(Op.MUL, dst=mul, a=gate, b=up)
+
+    down = g.act(f"{prefix}.down", (hidden,))
+    down_w = matrix_tensor(g, f"{prefix}.down_proj.w", hidden, inter, w.get("down_proj"))
+    g.emit(Op.TMV, dst=down, a=down_w, b=mul)
+    add_bias(g, down, (hidden,), w.get("down_bias"), f"{prefix}.down_bias")
+    g.emit(Op.ADD, dst=x, a=x, b=down)
+
+
+def compile_linear_layer(
+    cfg: LayerConfig,
+    weights: dict[str, Any] | None = None,
+    graph: Graph | None = None,
+    prefix: str = "l0",
+    x_index: int | None = None,
+) -> tuple[Graph, int]:
+    """Собрать линейный слой Qwen3.5: CONV4 + проекции + GDELTA.
+
+    Порядок ровно как в Qwen3-Next (`Qwen3NextGatedDeltaNet`):
+
+        q/k/v = in_proj_qkv(h1)          — в манифесте уже разрезано на три
+        q,k,v = conv1d(q,k,v)            — причинная свёртка, ядро 4
+        z     = in_proj_z(h1)
+        beta  = in_proj_b(h1)            — логит, sigmoid считает GDELTA
+        a     = in_proj_a(h1)
+        g     = −exp(A_log)·softplus(a + dt_bias)   — опкод DTGT
+        y     = GDELTA(q, k; состояние, v, beta, g, z, norm_w)
+        x    += out_proj(y)
+
+    Банк GDELTA (`c..c+5`) обязан идти в таблице тензоров подряд, поэтому
+    состояние, v, beta, g, z и norm_w добавляются в граф одной серией, до
+    весов: индексы — часть ABI, а не порядок вычислений.
+    """
+    if cfg.moe:
+        raise ValueError(
+            "гибридный слой с MoE не собран: Qwen3.5-4B плотный; для 27B "
+            "нужен отдельный хвост FFN"
+        )
+    g = graph if graph is not None else Graph(cfg)
+    w = weights or {}
+    hidden = cfg.hidden
+    hk, hv = cfg.linear_n_key_heads, cfg.linear_n_value_heads
+    dk, dv = cfg.linear_key_head_dim, cfg.linear_value_head_dim
+    key_dim, value_dim = cfg.linear_key_dim, cfg.linear_value_dim
+
+    if x_index is None:
+        x_index = g.act(f"{prefix}.x", (hidden,))
+    x = x_index
+
+    h1 = g.act(f"{prefix}.h1", (hidden,))
+    norm1 = vector_tensor(g, f"{prefix}.norm1.w", (hidden,), w.get("norm1"))
+    g.emit(Op.RMSN, dst=h1, a=x, b=norm1, imm=cfg.eps_imm)
+
+    # --- банк GDELTA: ровно шесть подряд идущих тензоров ------------------
+    state = g.add(vtm_ref.Tensor.state(f"{prefix}.gdn.state", (hv, dk, dv)))
+    v = g.act(f"{prefix}.gdn.v", (hv, dv))
+    beta = g.act(f"{prefix}.gdn.beta", (hv,))
+    gexp = g.act(f"{prefix}.gdn.g", (hv,))
+    z = g.act(f"{prefix}.gdn.z", (hv, dv))
+    norm_w = vector_tensor(g, f"{prefix}.gdn.norm.w", (dv,), w.get("norm_w"))
+    if norm_w != state + 5:
+        raise ValueError(
+            "GDELTA: банк состояния обязан идти подряд (state, v, beta, g, "
+            "z, norm_w)"
+        )
+
+    # --- q/k/v: проекции + причинная свёртка -------------------------------
+    conv_q_state = g.add(vtm_ref.Tensor.state(
+        f"{prefix}.conv_q.state", (cfg.linear_conv_kernel - 1, key_dim)
+    ))
+    conv_k_state = g.add(vtm_ref.Tensor.state(
+        f"{prefix}.conv_k.state", (cfg.linear_conv_kernel - 1, key_dim)
+    ))
+    conv_v_state = g.add(vtm_ref.Tensor.state(
+        f"{prefix}.conv_v.state", (cfg.linear_conv_kernel - 1, value_dim)
+    ))
+    q_raw = g.act(f"{prefix}.q_raw", (hk, dk))
+    k_raw = g.act(f"{prefix}.k_raw", (hk, dk))
+    v_raw = g.act(f"{prefix}.v_raw", (hv, dv))
+    q_w = matrix_tensor(g, f"{prefix}.q_proj.w", key_dim, hidden, w.get("q_proj"))
+    k_w = matrix_tensor(g, f"{prefix}.k_proj.w", key_dim, hidden, w.get("k_proj"))
+    v_w = matrix_tensor(g, f"{prefix}.v_proj.w", value_dim, hidden, w.get("v_proj"))
+    g.emit(Op.TMV, dst=q_raw, a=q_w, b=h1)
+    g.emit(Op.TMV, dst=k_raw, a=k_w, b=h1)
+    g.emit(Op.TMV, dst=v_raw, a=v_w, b=h1)
+    if (conv_q_state, conv_k_state, conv_v_state) == (state, state + 1, state + 2):
+        raise ValueError("конфликт состояния CONV4 и банка GDELTA")
+
+    q = g.act(f"{prefix}.q", (hk, dk))
+    k = g.act(f"{prefix}.k", (hk, dk))
+    conv_q_w = matrix_tensor(
+        g, f"{prefix}.conv_q.w", key_dim, cfg.linear_conv_kernel,
+        w.get("conv_q"), dense=True,
+    )
+    conv_k_w = matrix_tensor(
+        g, f"{prefix}.conv_k.w", key_dim, cfg.linear_conv_kernel,
+        w.get("conv_k"), dense=True,
+    )
+    conv_v_w = matrix_tensor(
+        g, f"{prefix}.conv_v.w", value_dim, cfg.linear_conv_kernel,
+        w.get("conv_v"), dense=True,
+    )
+    g.emit(Op.CONV4, dst=q, a=q_raw, b=conv_q_w, c=conv_q_state)
+    g.emit(Op.CONV4, dst=k, a=k_raw, b=conv_k_w, c=conv_k_state)
+    # v — тензор банка GDELTA (c+1); CONV4 пишет в него на месте (in-place
+    # разрешён: канал читает только свой x[c] и пишет y после сдвига).
+    g.emit(Op.CONV4, dst=v, a=v_raw, b=conv_v_w, c=conv_v_state)
+    # HF: causal_conv1d_fn(..., activation=self.activation) — после свёртки
+    # идёт SiLU (hidden_act: silu), ДО разрезания на q/k/v. Пропуск этой
+    # активации даёт правдоподобно неверные логиты (проверено на 4B).
+    g.emit(Op.SILU, dst=q, a=q)
+    g.emit(Op.SILU, dst=k, a=k)
+    g.emit(Op.SILU, dst=v, a=v)
+    # HF масштабирует q на 1/√Dk ПОСЛЕ L2-нормировки (в ядре delta rule):
+    # множитель до L2 сократился бы, поэтому он внутри GDELTA (флаг 0x02).
+    # Влияет через eps выходного RMSNorm — при rms(o)~1e-4 это разы (0243).
+
+    # --- z, beta, a, g -----------------------------------------------------
+    z_w = matrix_tensor(g, f"{prefix}.z_proj.w", value_dim, hidden, w.get("z_proj"))
+    g.emit(Op.TMV, dst=z, a=z_w, b=h1)
+    # beta/a — матрицы 32×hidden: импорт кладёт их fp32 (дешевле, чем терять
+    # биты переквантованием), TMV читает плотный fp32 наравне с Q4.
+    beta_w = matrix_tensor(
+        g, f"{prefix}.beta_proj.w", hv, hidden, w.get("beta_proj"), dense=True
+    )
+    g.emit(Op.TMV, dst=beta, a=beta_w, b=h1)
+    a_t = g.act(f"{prefix}.a", (hv,))
+    a_w = matrix_tensor(
+        g, f"{prefix}.a_proj.w", hv, hidden, w.get("a_proj"), dense=True
+    )
+    g.emit(Op.TMV, dst=a_t, a=a_w, b=h1)
+    a_log = vector_tensor(g, f"{prefix}.a_log", (hv,), w.get("a_log"))
+    dt_bias = vector_tensor(g, f"{prefix}.dt_bias", (hv,), w.get("dt_bias"))
+    g.emit(Op.DTGT, dst=gexp, a=a_t, b=a_log, c=dt_bias)
+
+    # --- шаг gated delta + выходной гейт -----------------------------------
+    y = g.act(f"{prefix}.gdn.out", (hv, dv))
+    gdelta_flags = vtm_ref.IFLAG_GDELTA_SCALE_Q
+    if cfg.linear_head_layout == "group_major":
+        gdelta_flags |= vtm_ref.IFLAG_GDELTA_GROUP_MAJOR
+    # eps GDELTA — в единицах 1e-6 (imm/1e6), а не 1e-3 как у RMSN: при
+    # rms(o)~1e-4 вклад 1e-6 решающий. cfg.eps_imm (eps×1000) здесь дал бы 0
+    # и завышал выход RMS-гейта в 4 раза (поймано сверкой слоя с HF, 0243).
+    g.emit(Op.GDELTA, dst=y, a=q, b=k, c=state,
+           flags=gdelta_flags, imm=int(round(cfg.eps * 1e6)))
+
+    out = g.act(f"{prefix}.o", (hidden,))
+    o_w = matrix_tensor(g, f"{prefix}.o_proj.w", hidden, value_dim, w.get("o_proj"))
+    g.emit(Op.TMV, dst=out, a=o_w, b=y)
+    g.emit(Op.ADD, dst=x, a=x, b=out)
+
+    _compile_dense_ffn(g, cfg, w, prefix, x)
+    return g, x
+
+
 def compile_layer(
     cfg: LayerConfig,
     weights: dict[str, Any] | None = None,
     graph: Graph | None = None,
     prefix: str = "l0",
     x_index: int | None = None,
+    layer_type: str = "full_attention",
 ) -> tuple[Graph, int]:
     """Собрать программу одного декодер-слоя.
 
@@ -621,6 +891,10 @@ def compile_layer(
     Программа слоя не содержит `HALT`: в модели за слоями идут финальный
     RMSN, lm_head и `SAMP`.
     """
+    if layer_type == "linear_attention":
+        return compile_linear_layer(
+            cfg, weights, graph, prefix=prefix, x_index=x_index
+        )
     g = graph if graph is not None else Graph(cfg)
     w = weights or {}
     hidden = cfg.hidden
@@ -645,6 +919,15 @@ def compile_layer(
     g.emit(Op.TMV, dst=q, a=q_w, b=h1)
     g.emit(Op.TMV, dst=k, a=k_w, b=h1)
     g.emit(Op.TMV, dst=v, a=v_w, b=h1)
+    # Выходной гейт Qwen3.5: q_proj выдаёт [q | gate], гейт идёт с той же
+    # нормализованной активации и умножается на выход внимания после ATTN.
+    attn_gate = None
+    if cfg.attn_output_gate:
+        attn_gate = g.act(f"{prefix}.attn_gate", (cfg.q_dim,))
+        gate_w = matrix_tensor(
+            g, f"{prefix}.attn_gate.w", cfg.q_dim, hidden, w.get("attn_gate")
+        )
+        g.emit(Op.TMV, dst=attn_gate, a=gate_w, b=h1)
     add_bias(g, q, (cfg.n_heads, 1, cfg.head_dim), w.get("q_bias"), f"{prefix}.q_bias")
     add_bias(g, k, (cfg.n_kv_heads, 1, cfg.head_dim), w.get("k_bias"), f"{prefix}.k_bias")
     add_bias(g, v, (cfg.n_kv_heads, 1, cfg.head_dim), w.get("v_bias"), f"{prefix}.v_bias")
@@ -661,6 +944,12 @@ def compile_layer(
     rope_flags = (
         vtm_ref.IFLAG_ROPE_INTERLEAVED if cfg.rope_layout == "interleaved" else 0
     )
+    # Частичное RoPE Qwen3.5 (partial_rotary_factor): поворачиваются первые
+    # `rotary_dim` dim головы, остальные копируются как есть. Число берётся
+    # из меты (`rotary_dim`), а не из поля c: c — индекс тензора, и загрузчик
+    # вправе его проверять (поймано на мини-модели, 0243).
+    if cfg.rotary_dim and cfg.rotary_dim < cfg.head_dim:
+        rope_flags |= vtm_ref.IFLAG_ROPE_PARTIAL
     g.emit(Op.ROPE, dst=q, a=q, b=cfg.n_heads, flags=rope_flags, imm=0)
     g.emit(Op.ROPE, dst=k, a=k, b=cfg.n_kv_heads, flags=rope_flags, imm=0)
 
@@ -673,6 +962,12 @@ def compile_layer(
         Op.ATTN, dst=attn, a=q, b=k_cache, c=v_cache,
         flags=vtm_ref.IFLAG_CAUSAL, imm=0,
     )
+    if attn_gate is not None:
+        gate_sig = g.act(f"{prefix}.gate_sig", (cfg.q_dim,))
+        g.emit(Op.SIGM, dst=gate_sig, a=attn_gate)
+        attn_gated = g.act(f"{prefix}.attn_gated", (cfg.n_heads, 1, cfg.head_dim))
+        g.emit(Op.MUL, dst=attn_gated, a=attn, b=gate_sig)
+        attn = attn_gated
 
     out = g.act(f"{prefix}.o", (hidden,))
     o_w = matrix_tensor(g, f"{prefix}.o_proj.w", hidden, cfg.q_dim, w.get("o_proj"))
@@ -880,6 +1175,7 @@ def compile_model(
             graph=g,
             prefix=f"l{index}",
             x_index=x,
+            layer_type=cfg.layer_type(index),
         )
 
     # --- финальная норма и lm_head -----------------------------------------
@@ -944,6 +1240,18 @@ def compile_model(
         "expert_intermediate": int(cfg.expert_inter),
         "qk_norm": bool(cfg.qk_norm),
         "shared_expert_intermediate": int(cfg.shared_inter),
+        # Гибрид Qwen3.5 (0243): по этим ключам видно, что часть слоёв —
+        # линейное внимание, и сколько в них состояния.
+        "hybrid": bool(cfg.is_hybrid),
+        "layer_types": list(cfg.layer_types) if cfg.layer_types else [],
+        "attn_output_gate": bool(cfg.attn_output_gate),
+        "rotary_dim": int(cfg.rotary_dim or cfg.head_dim),
+        "linear_conv_kernel_dim": int(cfg.linear_conv_kernel) if cfg.is_linear else 0,
+        "linear_num_key_heads": int(cfg.linear_n_key_heads),
+        "linear_num_value_heads": int(cfg.linear_n_value_heads),
+        "linear_key_head_dim": int(cfg.linear_key_head_dim),
+        "linear_value_head_dim": int(cfg.linear_value_head_dim),
+        "linear_head_layout": str(cfg.linear_head_layout),
         # Где лежит таблица словаря: по этому ключу C/B-код и отладка
         # понимают, что EMB читает триты (kind 0), а не fp32.
         "embed": embed_storage,
@@ -960,7 +1268,12 @@ def compile_model(
         "rms_norm_eps_exact": cfg.eps,
         "context_len": cfg.context_len,
         "scale_block": vtm_ref.SCALE_BLOCK,
-        "model": dataclasses.asdict(cfg),
+        # layer_types — tuple в конфиге, а в JSON/контейнере список; иначе
+        # round-trip meta (write_vtm → read_vtm) не совпадает с планом.
+        "model": {
+            **dataclasses.asdict(cfg),
+            "layer_types": list(cfg.layer_types),
+        },
         "sampling": "greedy",
         # Решение по KV-бюджету видно без чтения stderr: сколько байт кэш,
         # какой кэп и что было запрошено. Ключ context_window появляется
@@ -1000,16 +1313,26 @@ DEFAULT_CONTEXT_LEN = 2048
 CONTEXT_STEPS: tuple[int, ...] = (2048, 1024, 512)
 
 
-def kv_cache_bytes(cfg: LayerConfig, context_len: int | None = None) -> int:
-    """Байты KV-кэшей в арене: `2 × n_layers × ctx × kv_dim × 4` (K и V).
+def kv_layers(cfg: LayerConfig) -> int:
+    """Сколько слоёв держат K/V-кэш (у гибрида — только полное внимание)."""
+    types = tuple(getattr(cfg, "layer_types", ()) or ())
+    if not types:
+        return int(getattr(cfg, "n_layers", 1))
+    return sum(1 for kind in types if kind == "full_attention")
 
-    В контейнер кэши не пишутся (задача 0101), но загрузчик выделяет под них
-    буфер в арене и проверяет сумму по `VTM_MAX_KV_BYTES`; компилятор обязан
-    считать ровно то же число, иначе запишет нечитаемый файл.
+
+def kv_cache_bytes(cfg: LayerConfig, context_len: int | None = None) -> int:
+    """Байты KV-кэшей в арене: `2 × слоёв_с_KV × ctx × kv_dim × 4`.
+
+    У гибрида Qwen3.5 (0243) кэш есть только у слоёв полного внимания
+    (каждый 4-й), у линейных вместо него — состояние CONV4/GDELTA, которое
+    считается отдельно и от ctx не зависит. В контейнер кэши не пишутся
+    (задача 0101), но загрузчик выделяет под них буфер в арене и проверяет
+    сумму по `VTM_MAX_KV_BYTES`; компилятор обязан считать ровно то же
+    число, иначе запишет нечитаемый файл.
     """
     ctx = int(cfg.context_len if context_len is None else context_len)
-    n_layers = int(getattr(cfg, "n_layers", 1))
-    return 2 * n_layers * ctx * cfg.kv_dim * 4
+    return 2 * kv_layers(cfg) * ctx * cfg.kv_dim * 4
 
 
 def kv_warning_message(info: dict[str, Any]) -> str:
@@ -1081,7 +1404,7 @@ def fit_context_window(
         "kv_bytes_by_context": values,
         "requested_kv_bytes": values[requested],
         "max_bytes": budget,
-        "n_layers": int(getattr(cfg, "n_layers", 1)),
+        "n_layers": kv_layers(cfg),
         "kv_dim": int(cfg.kv_dim),
         "chosen": chosen,
         "kv_bytes": values[chosen if chosen is not None else candidates[-1]],
@@ -1109,6 +1432,14 @@ _MATRIX_KEYS = {
     "feed_forward.up_proj": "up_proj", "up_proj": "up_proj",
     "mlp.down_proj": "down_proj", "ffn.down_proj": "down_proj",
     "feed_forward.down_proj": "down_proj", "down_proj": "down_proj",
+    # --- гибрид Qwen3.5 (0243) -------------------------------------------
+    "linear_attn.q_proj": "q_proj", "linear_attn.k_proj": "k_proj",
+    "linear_attn.v_proj": "v_proj", "linear_attn.o_proj": "o_proj",
+    "linear_attn.z_proj": "z_proj",
+    "linear_attn.a_proj": "a_proj", "linear_attn.beta_proj": "beta_proj",
+    "linear_attn.conv_q": "conv_q", "linear_attn.conv_k": "conv_k",
+    "linear_attn.conv_v": "conv_v",
+    "self_attn.attn_gate": "attn_gate", "linear_attn.attn_gate": "attn_gate",
 }
 _NORM_KEYS = {
     "input_layernorm": "norm1", "ln1": "norm1", "norm1": "norm1",
@@ -1202,6 +1533,12 @@ def _weight_role(name: str) -> tuple[str, int | None, str]:
         return "shared_up", layer, "shared_up"
     if tail in ("mlp.shared_expert.down_proj", "shared_expert.down_proj"):
         return "shared_down", layer, "shared_down"
+    if tail in ("linear_attn.norm", "linear_attn.norm_w"):
+        return "norm", layer, "norm_w"
+    if tail in ("linear_attn.A_log", "linear_attn.a_log"):
+        return "vector", layer, "a_log"
+    if tail in ("linear_attn.dt_bias",):
+        return "vector", layer, "dt_bias"
     if tail in ("self_attn.q_norm", "attn.q_norm", "attention.q_norm"):
         return "norm", layer, "q_norm"
     if tail in ("self_attn.k_norm", "attn.k_norm", "attention.k_norm"):
@@ -1214,17 +1551,31 @@ def _weight_role(name: str) -> tuple[str, int | None, str]:
     return "matrix", layer, key
 
 
-def _layer_matrix_dims(cfg: ModelConfig, key: str) -> tuple[int, int]:
-    hidden, q_dim, kv_dim = cfg.hidden, cfg.q_dim, cfg.kv_dim
+def _layer_matrix_dims(
+    cfg: ModelConfig, key: str, layer: int | None = None
+) -> tuple[int, int]:
+    hidden = cfg.hidden
     inter = cfg.intermediate
+    linear = layer is not None and cfg.layer_type(layer) == "linear_attention"
+    q_dim = cfg.linear_key_dim if linear else cfg.q_dim
+    kv_dim = cfg.linear_key_dim if linear else cfg.kv_dim
+    v_dim = cfg.linear_value_dim if linear else cfg.kv_dim
+    o_in = cfg.linear_value_dim if linear else cfg.q_dim
     return {
         "q_proj": (q_dim, hidden),
         "k_proj": (kv_dim, hidden),
-        "v_proj": (kv_dim, hidden),
-        "o_proj": (hidden, q_dim),
+        "v_proj": (v_dim, hidden),
+        "o_proj": (hidden, o_in),
         "gate_proj": (inter, hidden),
         "up_proj": (inter, hidden),
         "down_proj": (hidden, inter),
+        "attn_gate": (cfg.q_dim, hidden),
+        "z_proj": (cfg.linear_value_dim, hidden),
+        "a_proj": (cfg.linear_n_value_heads, hidden),
+        "beta_proj": (cfg.linear_n_value_heads, hidden),
+        "conv_q": (cfg.linear_key_dim, cfg.linear_conv_kernel),
+        "conv_k": (cfg.linear_key_dim, cfg.linear_conv_kernel),
+        "conv_v": (cfg.linear_value_dim, cfg.linear_conv_kernel),
     }[key]
 
 
@@ -1366,8 +1717,9 @@ def _short_weight_name(kind: str, layer: int | None, key: str) -> str:
         return "lm_head.w"
     if layer is None:
         return key
-    if kind in ("matrix", "norm", "router", "expert_gate", "expert_up",
-                "expert_down", "shared_gate", "shared_up", "shared_down"):
+    if kind in ("matrix", "norm", "vector", "conv", "router", "expert_gate",
+                "expert_up", "expert_down", "shared_gate", "shared_up",
+                "shared_down"):
         return f"l{layer}.{key}.w"
     return f"l{layer}.{key}"
 
@@ -1424,6 +1776,17 @@ def _manifest_architecture(manifest: dict[str, Any]) -> ModelConfig:
             expert_inter=int(arch.get("expert_intermediate") or 0),
             qk_norm=bool(arch.get("qk_norm", False)),
             shared_inter=int(arch.get("shared_expert_intermediate") or 0),
+            layer_types=tuple(arch.get("layer_types") or ()),
+            attn_output_gate=bool(arch.get("attn_output_gate", False)),
+            rotary_dim=int(arch.get("rotary_dim") or 0),
+            linear_conv_kernel=int(arch.get("linear_conv_kernel_dim") or 4),
+            linear_n_key_heads=int(arch.get("linear_num_key_heads") or 0),
+            linear_n_value_heads=int(arch.get("linear_num_value_heads") or 0),
+            linear_key_head_dim=int(arch.get("linear_key_head_dim") or 0),
+            linear_value_head_dim=int(arch.get("linear_value_head_dim") or 0),
+            linear_head_layout=str(
+                arch.get("linear_head_layout") or "head_major"
+            ),
         )
     except (TypeError, ValueError) as exc:
         raise ValueError(f"architecture в манифесте некорректна: {exc}") from exc
@@ -1599,7 +1962,7 @@ def load_export(
                 _expect_shape(shape, (cfg.vocab, cfg.hidden), name)
                 weights["embed"] = tensor
             elif role == "matrix":
-                expected = _layer_matrix_dims(cfg, key)
+                expected = _layer_matrix_dims(cfg, key, layer)
                 _expect_shape(shape, expected, name)
                 _layer_bucket(layer, name)[key] = tensor
             elif role in ("expert_gate", "expert_up", "expert_down"):
@@ -1688,7 +2051,7 @@ def load_export(
                 scale_dtype=scale_dtype,
             )
         elif role == "matrix":
-            expected = _layer_matrix_dims(cfg, key)
+            expected = _layer_matrix_dims(cfg, key, layer)
             _expect_shape(shape, expected, name)
             decoded = vtm_ref.decode_trit_segment(trit_data[offset:offset + length])
             tensor = vtm_ref.Tensor(
@@ -1804,14 +2167,21 @@ def load_export(
                 )
             _expect_shape(shape, _shared_dims(cfg, key), name)
             _layer_bucket(layer, name)[key] = tensor
-        elif kind in ("matrix", "norm", "bias"):
+        elif kind in ("matrix", "norm", "bias", "vector", "conv"):
             bucket = _layer_bucket(layer, name)
             if kind == "matrix":
-                _expect_shape(shape, _layer_matrix_dims(cfg, key), name)
+                _expect_shape(shape, _layer_matrix_dims(cfg, key, layer), name)
+                bucket[key] = tensor
+            elif kind == "conv":
+                _expect_shape(shape, _layer_matrix_dims(cfg, key, layer), name)
+                bucket[key] = tensor
+            elif kind == "vector":
+                _expect_shape(shape, (cfg.linear_n_value_heads,), name)
                 bucket[key] = tensor
             elif kind == "norm":
                 expect = (
                     (cfg.head_dim,) if key in ("q_norm", "k_norm")
+                    else (cfg.linear_value_head_dim,) if key == "norm_w"
                     else (cfg.hidden,)
                 )
                 _expect_shape(shape, expect, name)
@@ -1871,7 +2241,18 @@ def load_export(
     else:
         required_keys = list(_MATRIX_ORDER)
     for index, layer in enumerate(weights["layers"]):
-        missing = [key for key in required_keys if key not in layer]
+        if cfg.layer_type(index) == "linear_attention":
+            need = [
+                "q_proj", "k_proj", "v_proj", "o_proj", "z_proj",
+                "a_proj", "beta_proj", "conv_q", "conv_k", "conv_v",
+                "norm_w", "a_log", "dt_bias",
+                "gate_proj", "up_proj", "down_proj", "norm1", "norm2",
+            ]
+        else:
+            need = list(required_keys)
+            if cfg.attn_output_gate:
+                need = need + ["attn_gate"]
+        missing = [key for key in need if key not in layer]
         if missing:
             raise ValueError(
                 f"слой {index}: нет матриц {', '.join(missing)}; "
@@ -2047,7 +2428,12 @@ def make_synthetic(seed: int = 1, size: int = 128, mode: str = "attn") -> vtm_re
         "rope_theta": cfg.rope_theta,
         "rope_layout": cfg.rope_layout,
         "n_layers": cfg.n_layers,
-        "model": dataclasses.asdict(cfg),
+        # layer_types — tuple в конфиге, а в JSON/контейнере список; иначе
+        # round-trip meta (write_vtm → read_vtm) не совпадает с планом.
+        "model": {
+            **dataclasses.asdict(cfg),
+            "layer_types": list(cfg.layer_types),
+        },
         "synthetic": {
             "seed": int(seed),
             "size": int(size),

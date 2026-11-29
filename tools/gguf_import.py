@@ -20,16 +20,43 @@ Ollama отдаёт модели в GGUF. Чтобы Qwen из `~/.ollama/models
   длина запоминается — по ней находится `vocab`, если его нет в метаданных;
 * таблица тензоров: имя, размерности (порядок GGUF, ne[0] — младшая),
   тип, смещение от секции данных, размер в байтах;
-* типы: **F32, F16, BF16, Q4_0, Q4_1, Q8_0, Q4_K, Q6_K**. Q4_K/Q6_K нужны,
-  потому что ollama раздаёт Qwen в Q4_K_M: это супер-блок 256 значений из
-  8 (у Q6_K — 16) под-блоков, 6-битные масштабы/минимумы (`get_scale_min_k4`),
-  fp16 `d`/`dmin`. Остальные типы (Q5_K, Q3_K, IQ*, TQ*, F64, I8…) отвергаются
-  с именем типа и списком тензоров — не «на удачу».
+* типы: **F32, F16, BF16, Q4_0, Q4_1, Q8_0, Q4_K, Q5_K, Q6_K**. Q4_K/Q5_K/
+  Q6_K нужны, потому что ollama раздаёт Qwen в Q4_K_M: это супер-блок
+  256 значений из 8 (у Q6_K — 16) под-блоков, 6-битные масштабы/минимумы
+  (`get_scale_min_k4`), fp16 `d`/`dmin`; у Q5_K сверх нибблов 32 байта `qh`
+  с одним старшим битом на значение (`Q4_K_M` от Unsloth для Qwen3.5 кладёт
+  `attn_qkv`/`ssm_out` именно в Q5_K). Остальные типы (Q3_K, IQ*, TQ*, F64,
+  I8…) отвергаются с именем типа и списком тензоров — не «на удачу».
 
 Раскладка GGUF: `dims = [ne0, ne1, ...]`, `ne0` — самая быстрая (входная)
 размерность, поэтому форма HF — это `reversed(dims)`. Значения
 `blk.N.*` отображаются в Qwen/Llama-имена (`model.layers.N...`), которые
 понимает `tools/vtm_compile.py`.
+
+Гибрид Qwen3.5 (задача 0243)
+============================
+
+`general.architecture = qwen35` (и наличие `blk.0.ssm_a`) включают режим
+линейного внимания:
+
+* `qwen35.full_attention_interval` задаёт расписание: каждый N-й слой —
+  обычное внимание, остальные — `linear_attention` (у 4B: 3 линейных + 1
+  полный, 24 + 8 на модель);
+* слитые матрицы режутся по строкам (в ВТМ нет опкода «срез тензора»):
+  `attn_qkv` → `q_proj`/`k_proj`/`v_proj`, `ssm_conv1d` → `conv_q`/`conv_k`/
+  `conv_v`, `attn_q` полного слоя → `q_proj` + `attn_gate` при
+  `attn_output_gate`;
+* `ssm_a`/`ssm_dt.bias`/`ssm_norm` → `A_log`/`dt_bias`/`norm_w`, `ssm_alpha`
+  → `a_proj`, `ssm_beta` → `beta_proj`, `ssm_out` → `o_proj`;
+* маленькие проекции (32×hidden) хранятся fp32: переквантование в Q4 на них
+  только теряет биты;
+* `qwen35.rope.dimension_count` → частичное RoPE (`rotary_dim`), а
+  `rope.dimension_sections` (mRoPE) — раскладка `interleaved`; для текста все
+  три секции получают одну позицию, поэтому это обычный interleaved-RoPE на
+  первые `rotary_dim` dim;
+* vision-часть VL в GGUF отсутствует (языковая модель + `output_norm`); если
+  в файле есть `v.*`-тензоры, импорт назовёт их неизвестными, а не пропустит
+  молча.
 
 Что пишется
 ===========
@@ -318,6 +345,9 @@ _Q4_KIND_ALIASES = {
     "q4-k": "q4_k",
     "native": "q4_k",
     "ggml": "q4_k",
+    # mixed: Q4_K/Q6_K — нативно (kind 6/7), Q5_K/Q8_0 — переквант в Q4_1.
+    # Это режим auto для Q4_K_M-файлов, где часть матриц пришла Q5_K.
+    "mixed": "mixed",
     "q4_0": "q4_0",
     "q4-0": "q4_0",
     "q40": "q4_0",
@@ -380,6 +410,7 @@ GGUF_TYPES: dict[int, GgufType] = {
     3: GgufType(3, "Q4_1", 32, 20, "q4_1"),
     8: GgufType(8, "Q8_0", 32, 34, "q8_0"),
     12: GgufType(12, "Q4_K", 256, 144, "q4_k"),
+    13: GgufType(13, "Q5_K", 256, 176, "q5_k"),
     14: GgufType(14, "Q6_K", 256, 210, "q6_k"),
     30: GgufType(30, "BF16", 1, 2, "bf16"),
 }
@@ -493,26 +524,37 @@ class GgufFile:
     # -- чтение данных -------------------------------------------------------
 
     def iter_tensor_chunks(
-        self, info: TensorInfo, n_values: int | None = None
+        self, info: TensorInfo, n_values: int | None = None,
+        start_value: int = 0,
     ) -> Iterator[array]:
-        """Отдать значения тензора (fp32) кусками, начиная с первого.
+        """Отдать значения тензора (fp32) кусками, начиная с `start_value`.
 
         `n_values` ограничивает чтение префиксом (срез словаря/слоёв):
         реального смещения это не требует — строки таблицы словаря лежат
-        подряд с начала. Границы кусков кратны блоку типа, поэтому блок
-        никогда не разрезается; хвост последнего куска обрезается.
+        подряд с начала. `start_value` нужен гибридному импорту (0243):
+        слитые в GGUF матрицы (`attn_qkv`, `attn_q`) режутся на строки, а
+        строка — это непрерывный кусок `ne0` значений. Смещение обязано
+        быть кратно блоку типа (у всех строк Q4_K/Q5_K/Q6_K ne0 % 256 == 0).
+        Границы кусков кратны блоку типа, поэтому блок никогда не
+        разрезается; хвост последнего куска обрезается.
         """
         spec = info.spec
         total = info.n_elements
         if n_values is None:
             n_values = total
-        if not 0 < n_values <= total:
+        if start_value < 0 or start_value % spec.block:
             raise GgufError(
-                f"тензор {info.name!r}: запрошено {n_values} значений, "
-                f"в тензоре {total}"
+                f"тензор {info.name!r}: смещение {start_value} значений не "
+                f"кратно блоку {spec.block} типа {spec.name}"
+            )
+        if not 0 < n_values <= total - start_value:
+            raise GgufError(
+                f"тензор {info.name!r}: запрошено {n_values} значений с "
+                f"{start_value}, в тензоре {total}"
             )
         read_values = _align_up(n_values, spec.block)
-        start_byte = self.data_offset + info.offset
+        start_byte = (self.data_offset + info.offset
+                      + start_value // spec.block * spec.block_bytes)
         chunk_values = max(
             spec.block, (CHUNK_VALUES // spec.block) * spec.block
         )
@@ -525,7 +567,8 @@ class GgufFile:
                 if len(raw) != want // spec.block * spec.block_bytes:
                     raise GgufError(
                         f"тензор {info.name!r}: файл обрезан на значении "
-                        f"{done} (нужно {want}, прочитано {len(raw)} байт)"
+                        f"{start_value + done} (нужно {want}, прочитано "
+                        f"{len(raw)} байт)"
                     )
                 values = _dequantize(spec, raw, want)
                 done += want
@@ -543,7 +586,8 @@ class GgufFile:
         return data
 
     def iter_tensor_raw_chunks(
-        self, info: TensorInfo, chunk_bytes: int = 1 << 20
+        self, info: TensorInfo, chunk_bytes: int = 1 << 20,
+        start_byte: int = 0, length: int | None = None,
     ) -> Iterator[bytes]:
         """Сырые байты тензора кусками, кратными блоку GGML.
 
@@ -551,22 +595,39 @@ class GgufFile:
         контейнер байт-в-байт, поэтому деквантовать тензор в fp32 (как
         `iter_tensor_chunks`) не только дорого, но и вредно — это ровно та
         ступень потерь, которую убирает kind 6/7.
+
+        `start_byte`/`length` — окно внутри тензора (гибридный импорт 0243:
+        слитая матрица режется на строки, а строка Q4_K/Q6_K — целое число
+        блоков). Окно обязано быть кратно блоку.
         """
         spec = info.spec
         total = info.n_bytes
+        if length is None:
+            length = total - start_byte
+        if start_byte < 0 or start_byte % spec.block_bytes:
+            raise GgufError(
+                f"тензор {info.name!r}: байтовое смещение {start_byte} не "
+                f"кратно блоку {spec.name} ({spec.block_bytes} байт)"
+            )
+        if length <= 0 or start_byte + length > total:
+            raise GgufError(
+                f"тензор {info.name!r}: окно [{start_byte}, "
+                f"{start_byte + length}) вне {total} байт"
+            )
         step = max(
             spec.block_bytes, (int(chunk_bytes) // spec.block_bytes) * spec.block_bytes
         )
         with open(self.path, "rb") as handle:
-            handle.seek(self.data_offset + info.offset)
+            handle.seek(self.data_offset + info.offset + start_byte)
             done = 0
-            while done < total:
-                want = min(step, total - done)
+            while done < length:
+                want = min(step, length - done)
                 raw = handle.read(want)
                 if len(raw) != want:
                     raise GgufError(
-                        f"тензор {info.name!r}: файл обрезан на байте {done} "
-                        f"(нужно {want}, прочитано {len(raw)})"
+                        f"тензор {info.name!r}: файл обрезан на байте "
+                        f"{start_byte + done} (нужно {want}, прочитано "
+                        f"{len(raw)})"
                     )
                 yield raw
                 done += want
@@ -832,6 +893,8 @@ def _dequantize(spec: GgufType, raw: bytes, n_values: int) -> array:
         return _dequant_q8_0(raw, spec)
     if kind == "q4_k":
         return _dequant_q4_k(raw, spec)
+    if kind == "q5_k":
+        return _dequant_q5_k(raw, spec)
     if kind == "q6_k":
         return _dequant_q6_k(raw, spec)
     raise GgufError(f"тип {spec.name} не поддержан деквантованием")
@@ -887,6 +950,45 @@ def _dequant_q4_k(raw: bytes, spec: GgufType) -> array:
                 mm = dmin * minimum
                 table = [dd * value - mm for value in range(16)]
                 extend(map(table.__getitem__, nibbles))
+    return out
+
+
+def _dequant_q5_k(raw: bytes, spec: GgufType) -> array:
+    """Q5_K (176 байт/256 значений), как block_q5_K в ggml.
+
+    Раскладка блока: fp16 `d`, fp16 `dmin`, 12 байт 6-битных (scale, min) на
+    8 под-блоков по 32 значения, 32 байта `qs` (по нибблу на значение) и
+    32 байта `qh`. Старшие биты `qh` **транспонированы**: у под-блока `s`
+    (0..7) старший бит значения `k` (0..31) — это бит `s` байта `qh[k]`.
+    Это проверено на реальных весах: `blk.0.attn_qkv` Qwen3.5-4B, сверка с
+    safetensors даёт 0 расхождений из 256 на первом блоке (раскладка
+    «бит = значение % 8» давала 53 %).
+
+    Нибблы — как у Q4_K: 64-значный кусок `qs[32c .. 32c+32]`, младшие
+    нибблы — значения `64c..64c+31`, старшие — `64c+32..64c+63`.
+    """
+    out = array("f")
+    extend = out.extend
+    for offset in range(0, len(raw), spec.block_bytes):
+        (d, dmin) = struct.unpack_from("<ee", raw, offset)
+        scales = raw[offset + 4: offset + 16]
+        qh = raw[offset + 16: offset + 48]
+        qs = raw[offset + 48: offset + 176]
+        for sub in range(8):  # 8 под-блоков по 32 значения
+            scale, minimum = _scale_min_k4(sub, scales)
+            dd = d * scale
+            mm = dmin * minimum
+            chunk = qs[(sub // 2) * 32: (sub // 2) * 32 + 32]
+            if sub % 2:
+                nibbles = chunk.translate(_HIGH_NIBBLE)
+            else:
+                nibbles = chunk.translate(_LOW_NIBBLE)
+            # q = (nibble + 16·bit) — 5 бит; bit = (qh[k] >> sub) & 1.
+            values = [
+                dd * (nibble + (16 if (qh[k] >> sub) & 1 else 0)) - mm
+                for k, nibble in enumerate(nibbles)
+            ]
+            extend(values)
     return out
 
 
@@ -978,9 +1080,10 @@ def _normalize_q4_kind(kind: str) -> str:
     if normalized is None:
         raise GgufError(
             f"q4_kind={kind!r}, допустимо auto (по умолчанию: q4_k, если "
-            "источник — Q4_K/Q6_K и контейнер влезает в 4 ГиБ; иначе q4_1, "
-            "если влезает, иначе q4_0) | q4_k (нативно, блоки GGML) | "
-            "q4_1 (asym) | q4_0 (sym)"
+            "источник — Q4_K/Q6_K и контейнер влезает в 4 ГиБ; mixed, если "
+            "часть матриц Q5_K/Q8_0 (они в Q4_1, остальные нативно); иначе "
+            "q4_1, если влезает, иначе q4_0) | q4_k (нативно, блоки GGML) | "
+            "mixed | q4_1 (asym) | q4_0 (sym)"
         )
     return normalized
 
@@ -1691,10 +1794,171 @@ LAYER_TENSORS: dict[str, tuple[str, str, str]] = {
     "ffn_gate.bias": ("mlp.gate_proj.bias", "bias", "gate_bias"),
     "ffn_up.bias": ("mlp.up_proj.bias", "bias", "up_bias"),
     "ffn_down.bias": ("mlp.down_proj.bias", "bias", "down_bias"),
+    # --- гибрид Qwen3.5: Gated Delta Net (0243) ---------------------------
+    # HF-имена — по аналогии с Qwen3-Next (`linear_attn.*`); для ВТМ важны
+    # роли и ключи, а не то, как они назывались в чекпоинте.
+    "post_attention_norm.weight": (
+        "post_attention_layernorm.weight", "norm", "norm2",
+    ),
+    "attn_qkv.weight": ("linear_attn.qkv_proj.weight", "matrix", "qkv"),
+    "attn_gate.weight": ("linear_attn.z_proj.weight", "matrix", "z_proj"),
+    "ssm_conv1d.weight": ("linear_attn.conv1d.weight", "conv", "conv"),
+    "ssm_out.weight": ("linear_attn.o_proj.weight", "matrix", "o_proj"),
+    "ssm_a": ("linear_attn.A_log", "vector", "a_log"),
+    "ssm_dt.bias": ("linear_attn.dt_bias", "vector", "dt_bias"),
+    "ssm_norm.weight": ("linear_attn.norm.weight", "norm", "norm_w"),
+    "ssm_alpha.weight": ("linear_attn.a_proj.weight", "matrix", "a_proj"),
+    "ssm_beta.weight": ("linear_attn.beta_proj.weight", "matrix", "beta_proj"),
 }
 
 _MATRIX_KEYS = ("q_proj", "k_proj", "v_proj", "o_proj",
                 "gate_proj", "up_proj", "down_proj")
+
+
+#: Матрицы, которые в Qwen3.5 настолько малы (32×2560), что их дешевле
+#: хранить fp32, чем терять биты при переквантовании в Q4 (0243).
+_SMALL_FP32_KEYS = ("a_proj", "beta_proj")
+
+
+@dataclass(frozen=True)
+class _Piece:
+    """Кусок GGUF-тензора: либо весь тензор, либо срез по строкам (0243)."""
+
+    hf_name: str
+    role: str
+    key: str
+    shape: tuple[int, ...]
+    value_start: int = 0
+    byte_start: int = 0
+    byte_length: int = 0
+    #: Перестановка строк (0243): куски (start_row, n_rows) в нужном порядке.
+    row_chunks: tuple[tuple[int, int], ...] = ()
+    #: Для перестановки строк: (start_row, n_rows) куски в нужном порядке.
+    row_chunks: tuple[tuple[int, int], ...] = ()
+
+
+def _split_rows(
+    info: TensorInfo, hf_base: str, role: str,
+    parts: tuple[tuple[str, str, int], ...],
+) -> list[_Piece]:
+    """Разрезать GGUF-матрицу `[rows, cols]` на строковые куски.
+
+    `parts` — (ключ, HF-суффикс, число строк). Строка в GGUF — непрерывный
+    кусок `ne0` значений, поэтому и значение, и байты режутся по строкам.
+    """
+    rows, cols = info.hf_shape
+    spec = info.spec
+    block_bytes = spec.block_bytes
+    total_rows = sum(count for _, _, count in parts)
+    if total_rows != rows:
+        raise GgufError(
+            f"{info.name}: куски дают {total_rows} строк, а в тензоре {rows}"
+        )
+    if cols % spec.block:
+        raise GgufError(
+            f"{info.name}: ne0={cols} не кратно блоку {spec.block} — "
+            "строку нельзя нарезать"
+        )
+    row_values = cols
+    row_bytes = cols // spec.block * block_bytes
+    pieces: list[_Piece] = []
+    start_row = 0
+    for key, suffix, count in parts:
+        pieces.append(_Piece(
+            hf_name=f"{hf_base}.{suffix}.weight",
+            role=role,
+            key=key,
+            shape=(count, cols),
+            value_start=start_row * row_values,
+            byte_start=start_row * row_bytes,
+            byte_length=count * row_bytes,
+        ))
+        start_row += count
+    return pieces
+
+
+def _expand_tensor(
+    cfg: ModelConfig, info: TensorInfo, hf_name: str,
+    role: str, layer: int | None, key: str,
+) -> list[_Piece]:
+    """GGUF-тензор -> один или несколько кусков манифеста.
+
+    Слитые матрицы Qwen3.5 (`attn_qkv`, `attn_q` с выходным гейтом,
+    `ssm_conv1d`) режутся здесь, а не в компиляторе: у ВТМ нет опкода
+    «взять срез тензора», и три отдельных TMV по тем же строкам — ровно то
+    же самое, что один TMV по конкатенации.
+    """
+    if layer is None:
+        return [_Piece(hf_name, role, key, tuple(info.hf_shape))]
+    kind = cfg.layer_type(layer)
+    base = f"model.layers.{layer}"
+    if key == "qkv":
+        if kind != "linear_attention":
+            raise GgufError(f"{info.name}: attn_qkv в полном слое {layer}")
+        key_dim, value_dim = cfg.linear_key_dim, cfg.linear_value_dim
+        return _split_rows(
+            info, f"{base}.linear_attn", "matrix",
+            (
+                ("q_proj", "q_proj", key_dim),
+                ("k_proj", "k_proj", key_dim),
+                ("v_proj", "v_proj", value_dim),
+            ),
+        )
+    if key == "conv":
+        if kind != "linear_attention":
+            raise GgufError(f"{info.name}: conv1d в полном слое {layer}")
+        channels = int(info.dims[1])
+        rows, width = info.hf_shape
+        if int(info.dims[0]) != cfg.linear_conv_kernel or rows != channels:
+            raise GgufError(
+                f"{info.name}: dims={info.dims}, ожидалось "
+                f"({cfg.linear_conv_kernel}, {channels})"
+            )
+        key_dim, value_dim = cfg.linear_key_dim, cfg.linear_value_dim
+        if key_dim * 2 + value_dim != channels:
+            raise GgufError(
+                f"{info.name}: каналов {channels}, а q/k/v дают "
+                f"{key_dim * 2 + value_dim}"
+            )
+        pieces = []
+        start = 0
+        for suffix, count in (
+            ("conv_q", key_dim), ("conv_k", key_dim), ("conv_v", value_dim)
+        ):
+            pieces.append(_Piece(
+                hf_name=f"{base}.linear_attn.{suffix}.weight",
+                role="conv", key=suffix, shape=(count, width),
+                value_start=start * width,
+                byte_start=start * width * info.spec.block_bytes
+                // info.spec.block,
+                byte_length=count * width * info.spec.block_bytes
+                // info.spec.block,
+            ))
+            start += count
+        return pieces
+    if key == "q_proj" and cfg.attn_output_gate and kind == "full_attention":
+        # HF режет q_proj как view(..., heads, 2·head_dim).chunk(2, -1):
+        # у каждой головы сначала q (head_dim строк), затем gate. GGUF хранит
+        # ту же раскладку, поэтому q/gate собираются из 256-строчных кусков
+        # (у Q4_K строка кратна блоку — нативное копирование остаётся целым).
+        heads, hd = cfg.n_heads, cfg.head_dim
+        q_chunks = tuple((h * 2 * hd, hd) for h in range(heads))
+        gate_chunks = tuple((h * 2 * hd + hd, hd) for h in range(heads))
+        cols = info.hf_shape[1]
+        return [
+            _Piece(
+                hf_name=f"{base}.self_attn.q_proj.weight", role="matrix",
+                key="q_proj", shape=(cfg.q_dim, cols),
+                value_start=0, byte_start=0, byte_length=0,
+                row_chunks=q_chunks,
+            ),
+            _Piece(
+                hf_name=f"{base}.self_attn.attn_gate.weight", role="matrix",
+                key="attn_gate", shape=(cfg.q_dim, cols),
+                row_chunks=gate_chunks,
+            ),
+        ]
+    return [_Piece(hf_name, role, key, tuple(info.hf_shape))]
 
 
 def _split_layer_name(name: str) -> tuple[int | None, str]:
@@ -1756,6 +2020,51 @@ class ModelConfig:
     qk_norm: bool = False
     n_layers_source: int = 0
     vocab_source: int = 0
+    # --- гибрид Qwen3.5 (0243): Gated Delta Net -------------------------
+    #: Тип каждого слоя: "linear_attention" (CONV4+GDELTA) или
+    #: "full_attention" (обычное внимание). Пусто — все слои обычные.
+    layer_types: tuple[str, ...] = ()
+    #: Выходной гейт полного внимания Qwen3.5: q_proj выдаёт 2·q_dim и
+    #: вторая половина умножается на sigmoid(attn_output).
+    attn_output_gate: bool = False
+    #: Частичное RoPE: сколько первых dim головы поворачивать (0 — все).
+    rotary_dim: int = 0
+    #: Раскладка пар RoPE: "half" (GPT-J) или "interleaved" (GPT-NeoX/mRoPE).
+    rope_layout: str = "half"
+    linear_n_key_heads: int = 0
+    linear_n_value_heads: int = 0
+    linear_key_head_dim: int = 0
+    linear_value_head_dim: int = 0
+    linear_conv_kernel: int = 4
+    #: Раскладка value-голов: "head_major" (2·kh+g, как в HF) или
+    #: "group_major" (g·Hk+kh — так GGUF Qwen3.5 хранит ssm_a/dt_bias/beta/
+    #: z/v/o/conv: проверено сверкой с safetensors). GDELTA получает флаг.
+    linear_head_layout: str = "head_major"
+
+    @property
+    def is_hybrid(self) -> bool:
+        return bool(self.layer_types) and any(
+            kind == "linear_attention" for kind in self.layer_types
+        )
+
+    @property
+    def linear_key_dim(self) -> int:
+        return self.linear_n_key_heads * self.linear_key_head_dim
+
+    @property
+    def linear_value_dim(self) -> int:
+        return self.linear_n_value_heads * self.linear_value_head_dim
+
+    @property
+    def conv_dim(self) -> int:
+        return 2 * self.linear_key_dim + self.linear_value_dim
+
+    def layer_type(self, index: int) -> str:
+        if not self.layer_types:
+            return "full_attention"
+        if not 0 <= index < len(self.layer_types):
+            raise GgufError(f"слой {index} вне layer_types")
+        return self.layer_types[index]
 
     @property
     def q_dim(self) -> int:
@@ -1766,7 +2075,7 @@ class ModelConfig:
         return self.n_kv_heads * self.head_dim
 
     def as_dict(self) -> dict[str, Any]:
-        return {
+        result = {
             "hidden": self.hidden,
             "n_heads": self.n_heads,
             "n_kv_heads": self.n_kv_heads,
@@ -1778,10 +2087,24 @@ class ModelConfig:
             "max_context": self.max_context,
             "rope_theta": self.rope_theta,
             "rms_norm_eps": self.rms_norm_eps,
-            "rope_layout": "half",
+            "rope_layout": self.rope_layout,
             "tie_word_embeddings": self.tie_word_embeddings,
             "qk_norm": bool(self.qk_norm),
+            "attn_output_gate": bool(self.attn_output_gate),
         }
+        if self.rotary_dim:
+            result["rotary_dim"] = self.rotary_dim
+        if self.is_hybrid:
+            result.update({
+                "layer_types": list(self.layer_types),
+                "linear_conv_kernel_dim": self.linear_conv_kernel,
+                "linear_num_key_heads": self.linear_n_key_heads,
+                "linear_num_value_heads": self.linear_n_value_heads,
+                "linear_key_head_dim": self.linear_key_head_dim,
+                "linear_value_head_dim": self.linear_value_head_dim,
+                "linear_head_layout": self.linear_head_layout,
+            })
+        return result
 
 
 def _uniform_int(value: Any, what: str) -> int:
@@ -1852,11 +2175,23 @@ def infer_config(
     eps = _meta_float(
         gguf.metadata, prefix + "attention.layer_norm_rms_epsilon", 1e-6
     )
+    # Гибрид Qwen3.5: часть слоёв линейная (gated delta), и QK-norm есть
+    # только у полных. Поэтому «эталонный» слой для норм — первый полный.
+    hybrid = (
+        gguf.has_tensor("blk.0.ssm_a")
+        or gguf.metadata.get(prefix + "ssm.conv_kernel") is not None
+    )
+    early_interval = 4
+    if hybrid:
+        early_interval = _meta_int(
+            gguf.metadata, prefix + "full_attention_interval", default=4
+        )
+    full_index = early_interval - 1 if hybrid else 0
     # Qwen3 хранит head_dim=128 при hidden=2560 и 32 головах: hidden/heads
     # даёт 80 и молча ломает RoPE/формы. Если key_length в GGUF нет, у Qwen3
     # размер головы берётся из attn_q_norm (вектор ровно head_dim).
-    q_norm = gguf.has_tensor("blk.0.attn_q_norm.weight")
-    k_norm = gguf.has_tensor("blk.0.attn_k_norm.weight")
+    q_norm = gguf.has_tensor(f"blk.{full_index}.attn_q_norm.weight")
+    k_norm = gguf.has_tensor(f"blk.{full_index}.attn_k_norm.weight")
     if q_norm != k_norm:
         raise GgufError(
             "есть только одна из attn_q_norm/attn_k_norm — QK-norm неполный; "
@@ -1865,7 +2200,7 @@ def infer_config(
     qk_norm = bool(q_norm)
     norm_head_dim = 0
     if qk_norm:
-        dims = gguf.tensor("blk.0.attn_q_norm.weight").dims
+        dims = gguf.tensor(f"blk.{full_index}.attn_q_norm.weight").dims
         if len(dims) != 1:
             raise GgufError(
                 f"attn_q_norm.weight: {len(dims)} измерений, ожидалось 1"
@@ -1912,6 +2247,111 @@ def infer_config(
         raise GgufError(f"конфиг: rope_theta={rope_theta!r}")
     if not math.isfinite(eps) or eps < 0:
         raise GgufError(f"конфиг: rms_norm_eps={eps!r}")
+
+    # --- гибрид Qwen3.5: gated delta (0243) --------------------------------
+    # `hybrid` и `early_interval` найдены выше (до QK-norm полного слоя).
+    layer_types: tuple[str, ...] = ()
+    attn_output_gate = False
+    rotary_dim = 0
+    rope_layout = "half"
+    lin_n_key = lin_n_value = 0
+    lin_key_dim = lin_value_dim = 0
+    lin_conv = 4
+    head_layout = "head_major"
+    if hybrid:
+        interval = early_interval
+        if interval <= 0:
+            raise GgufError(f"конфиг: full_attention_interval={interval}")
+        layer_types = tuple(
+            "full_attention" if (index + 1) % interval == 0
+            else "linear_attention"
+            for index in range(n_layers_source)
+        )
+        lin_conv = _meta_int(gguf.metadata, prefix + "ssm.conv_kernel", default=4)
+        lin_n_key = _meta_int(
+            gguf.metadata, prefix + "ssm.group_count",
+            default=_meta_int(gguf.metadata, prefix + "ssm.time_step_rank"),
+        )
+        lin_n_value = _meta_int(
+            gguf.metadata, prefix + "ssm.time_step_rank", default=lin_n_key
+        )
+        lin_value_dim = _meta_int(
+            gguf.metadata, prefix + "ssm.inner_size", default=0
+        )
+        state_size = _meta_int(
+            gguf.metadata, prefix + "ssm.state_size", default=0
+        )
+        if not gguf.has_tensor("blk.0.attn_qkv.weight"):
+            raise GgufError(
+                "гибрид без blk.0.attn_qkv.weight: не из чего взять ширину "
+                "qkv-свёртки"
+            )
+        conv_dim = int(gguf.tensor("blk.0.attn_qkv.weight").dims[1])
+        if not lin_value_dim:
+            raise GgufError("гибрид: нет ssm.inner_size (ширина value)")
+        if (conv_dim - lin_value_dim) % 2:
+            raise GgufError(
+                f"гибрид: qkv ne1={conv_dim} − value={lin_value_dim} не "
+                "делится на 2 — q/k не одинаковой ширины"
+            )
+        lin_key_dim = (conv_dim - lin_value_dim) // 2
+        if lin_key_dim % lin_n_key:
+            raise GgufError(
+                f"гибрид: key_dim={lin_key_dim} не делится на key-голов "
+                f"{lin_n_key}"
+            )
+        if lin_value_dim % lin_n_value:
+            raise GgufError(
+                f"гибрид: value_dim={lin_value_dim} не делится на value-голов "
+                f"{lin_n_value}"
+            )
+        key_head_dim = lin_key_dim // lin_n_key
+        value_head_dim = lin_value_dim // lin_n_value
+        # GGUF-конвертер Qwen3.5 переставляет value-головы в group-major
+        # (проверено по safetensors: ssm_a/dt_bias/beta/z/o/conv — все в одной
+        # перестановке). Признак — архитектура qwen35.
+        head_layout = (
+            "group_major"
+            if arch.startswith("qwen3") and lin_n_value > lin_n_key
+            else "head_major"
+        )
+        if state_size and key_head_dim != state_size:
+            raise GgufError(
+                f"гибрид: key_head_dim={key_head_dim}, а ssm.state_size="
+                f"{state_size}"
+            )
+        if lin_n_value % lin_n_key:
+            raise GgufError(
+                f"гибрид: {lin_n_value} value-голов не делятся на "
+                f"{lin_n_key} key-голов"
+            )
+        if key_head_dim <= 0 or value_head_dim <= 0:
+            raise GgufError("гибрид: пустые головы линейного внимания")
+        # Выходной гейт полного внимания: q_proj вдвое шире q_dim.
+        if gguf.has_tensor(f"blk.{full_index}.attn_q.weight"):
+            q_rows = int(gguf.tensor(f"blk.{full_index}.attn_q.weight").dims[1])
+            q_dim = n_heads * head_dim
+            if q_rows == 2 * q_dim:
+                attn_output_gate = True
+            elif q_rows != q_dim:
+                raise GgufError(
+                    f"гибрид: attn_q ne1={q_rows}, ожидалось {q_dim} или "
+                    f"2×{q_dim} (выходной гейт)"
+                )
+        rotary_dim = _meta_int(
+            gguf.metadata, prefix + "rope.dimension_count", default=0
+        )
+        if rotary_dim:
+            if rotary_dim > head_dim or rotary_dim % 2:
+                raise GgufError(
+                    f"конфиг: rope.dimension_count={rotary_dim} при "
+                    f"head_dim={head_dim} — не бывает"
+                )
+        # mRoPE Qwen3.5: section-перестановка касается только cos/sin, а
+        # поворот (apply_rotary_pos_emb) — half-раскладка HF (rotate_half по
+        # первым rotary_dim). interleaved здесь был бы ошибкой: проверено по
+        # transformers/models/qwen3_5/modeling_qwen3_5.py.
+        rope_layout = "half"
 
     # vocab: метаданные -> dims token_embd -> длина массива токенов.
     vocab = None
@@ -1994,6 +2434,18 @@ def infer_config(
         qk_norm=qk_norm,
         n_layers_source=n_layers_source,
         vocab_source=vocab,
+        layer_types=layer_types[:n_layers],
+        attn_output_gate=attn_output_gate,
+        rotary_dim=rotary_dim,
+        rope_layout=rope_layout,
+        linear_n_key_heads=lin_n_key,
+        linear_n_value_heads=lin_n_value,
+        linear_key_head_dim=(lin_key_dim // lin_n_key) if lin_n_key else 0,
+        linear_value_head_dim=(
+            lin_value_dim // lin_n_value if lin_n_value else 0
+        ),
+        linear_conv_kernel=lin_conv,
+        linear_head_layout=head_layout,
     )
 
 
@@ -2013,11 +2465,17 @@ class PlannedTensor:
     shape: tuple[int, ...]
     n_values: int
     target: str  # q4 | int8 | f32 | f16
+    #: Срез внутри GGUF-тензора (0243): строка `ne0` — непрерывный кусок.
+    value_start: int = 0
+    byte_start: int = 0
+    byte_length: int = 0
+    #: Перестановка строк (0243): куски (start_row, n_rows) в нужном порядке.
+    row_chunks: tuple[tuple[int, int], ...] = ()
 
 
 _ROLE_ORDER = {
-    "embed": 0, "matrix": 1, "norm": 2, "bias": 3,
-    "final_norm": 4, "lm_head": 5,
+    "embed": 0, "matrix": 1, "conv": 2, "vector": 2, "norm": 3, "bias": 4,
+    "final_norm": 5, "lm_head": 6,
 }
 
 
@@ -2099,88 +2557,106 @@ def plan_import(
             continue  # срез --limit-layers: остальные слои не нужны
         if role == "lm_head" and cfg.tie_word_embeddings:
             continue  # tied: таблица уже есть как embed
-        shape = info.hf_shape
-        if role in ("embed", "lm_head"):
-            expected = (cfg.vocab, cfg.hidden)
-            n_values = cfg.vocab * cfg.hidden
-            if shape[0] < expected[0] or shape[1] != expected[1]:
-                raise GgufError(
-                    f"{info.name}: форма {shape}, а нужно не меньше "
-                    f"{expected} (срез словаря берётся с начала строк)"
+        for piece in _expand_tensor(cfg, info, hf_name, role, layer, key):
+            shape = piece.shape
+            if role in ("embed", "lm_head"):
+                expected = (cfg.vocab, cfg.hidden)
+                n_values = cfg.vocab * cfg.hidden
+                if shape[0] < expected[0] or shape[1] != expected[1]:
+                    raise GgufError(
+                        f"{info.name}: форма {shape}, а нужно не меньше "
+                        f"{expected} (срез словаря берётся с начала строк)"
+                    )
+                # --limit-vocab: пишется только начало таблицы, и в манифесте
+                # должна стоять урезанная форма, иначе компилятор ждёт больше
+                # значений, чем лежит в сегменте.
+                shape = expected
+            else:
+                expected = _expected_shape(
+                    cfg, piece.role, layer, piece.key, info.name
                 )
-        else:
-            expected = _expected_shape(cfg, role, layer, key, info.name)
-            if shape != expected:
+                if shape != expected:
+                    raise GgufError(
+                        f"{info.name}: форма {piece.key} {shape}, ожидалась "
+                        f"{expected}"
+                    )
+                n_values = math.prod(shape)
+            native = (
+                fmt == "q4"
+                and q4_kind in ("q4_k", "mixed")
+                and piece.role in ("matrix", "lm_head")
+                and info.spec.kind in ("q4_k", "q6_k")
+            )
+            if native:
+                # Нативное хранение (kind 6/7): блок GGML — 256 значений, и
+                # копировать можно только целые блоки.
+                if n_values % Q4K_BLOCK_VALUES:
+                    raise GgufError(
+                        f"{info.name}: {n_values} значений не кратны блоку "
+                        f"GGML {Q4K_BLOCK_VALUES} — нельзя скопировать как "
+                        "kind 6/7"
+                    )
+            elif (
+                fmt == "q4"
+                and piece.role in ("matrix", "lm_head")
+                and n_values % Q4_SCALE_BLOCK
+            ):
                 raise GgufError(
-                    f"{info.name}: форма {shape}, ожидалась {expected}"
+                    f"{info.name}: {n_values} значений не кратны группе Q4 "
+                    f"{Q4_SCALE_BLOCK} — такой тензор нельзя записать как kind 5"
                 )
-            n_values = info.n_elements
-        native = (
-            fmt == "q4"
-            and q4_kind == "q4_k"
-            and role in ("matrix", "lm_head")
-            and info.spec.kind in ("q4_k", "q6_k")
-        )
-        if native:
-            # Нативное хранение (kind 6/7): блок GGML — 256 значений, и
-            # копировать можно только целые блоки.
-            if n_values % Q4K_BLOCK_VALUES:
+            if (
+                (fmt == "trit" or embed_mode == "trit")
+                and piece.role in ("matrix", "lm_head", "embed")
+                and n_values % TRIT_SCALE_BLOCK
+            ):
                 raise GgufError(
-                    f"{info.name}: {n_values} значений не кратны блоку "
-                    f"GGML {Q4K_BLOCK_VALUES} — нельзя скопировать как kind 6/7"
+                    f"{info.name}: {n_values} значений не кратны блоку тритов "
+                    f"{TRIT_SCALE_BLOCK} — такой тензор нельзя записать в TRT1"
                 )
-        elif (
-            fmt == "q4"
-            and role in ("matrix", "lm_head")
-            and n_values % Q4_SCALE_BLOCK
-        ):
-            raise GgufError(
-                f"{info.name}: {n_values} значений не кратны группе Q4 "
-                f"{Q4_SCALE_BLOCK} — такой тензор нельзя записать как kind 5"
+            if embed_mode == "int8" and role == "embed":
+                target = "int8"
+            elif embed_mode == "trit" and role == "embed":
+                target = "trit"
+            elif piece.role in ("norm", "final_norm", "bias", "vector", "conv"):
+                target = "f32"
+            elif piece.key in _SMALL_FP32_KEYS:
+                target = "f32"
+            elif embed_mode in ("float32", "float16") and role == "embed":
+                target = "f32" if embed_mode == "float32" else "f16"
+            elif piece.role in ("matrix", "lm_head") and native:
+                # Q4_K -> kind 6, Q6_K -> kind 7: байты GGUF как есть.
+                target = "q4k" if info.spec.kind == "q4_k" else "q6k"
+            elif piece.role in ("matrix", "lm_head"):
+                target = "q4" if fmt == "q4" else "trit"
+            else:
+                target = "f32"
+            token = (piece.role, layer, piece.key)
+            if token in seen_roles:
+                raise GgufError(
+                    f"дубликат тензора по роли {piece.role}/{layer}/"
+                    f"{piece.key}"
+                )
+            seen_roles.add(token)
+            if layer is not None:
+                layer_keys[layer].add(piece.key)
+            plans.append(
+                PlannedTensor(
+                    info=info,
+                    gguf_name=info.name,
+                    hf_name=piece.hf_name,
+                    role=piece.role,
+                    layer=layer,
+                    key=piece.key,
+                    shape=shape,
+                    n_values=n_values,
+                    target=target,
+                    value_start=piece.value_start,
+                    byte_start=piece.byte_start,
+                    byte_length=piece.byte_length,
+                    row_chunks=piece.row_chunks,
+                )
             )
-        if (
-            (fmt == "trit" or embed_mode == "trit")
-            and role in ("matrix", "lm_head", "embed")
-            and n_values % TRIT_SCALE_BLOCK
-        ):
-            raise GgufError(
-                f"{info.name}: {n_values} значений не кратны блоку тритов "
-                f"{TRIT_SCALE_BLOCK} — такой тензор нельзя записать в TRT1"
-            )
-        if embed_mode == "int8" and role == "embed":
-            target = "int8"
-        elif embed_mode == "trit" and role == "embed":
-            target = "trit"
-        elif role in ("norm", "final_norm", "bias"):
-            target = "f32"
-        elif embed_mode in ("float32", "float16") and role == "embed":
-            target = "f32" if embed_mode == "float32" else "f16"
-        elif role in ("matrix", "lm_head") and native:
-            # Q4_K -> kind 6, Q6_K -> kind 7: байты GGUF как есть.
-            target = "q4k" if info.spec.kind == "q4_k" else "q6k"
-        elif role in ("matrix", "lm_head"):
-            target = "q4" if fmt == "q4" else "trit"
-        else:
-            target = "f32"
-        token = (role, layer, key)
-        if token in seen_roles:
-            raise GgufError(f"дубликат тензора по роли {role}/{layer}/{key}")
-        seen_roles.add(token)
-        if layer is not None:
-            layer_keys[layer].add(key)
-        plans.append(
-            PlannedTensor(
-                info=info,
-                gguf_name=info.name,
-                hf_name=hf_name,
-                role=role,
-                layer=layer,
-                key=key,
-                shape=expected,
-                n_values=n_values,
-                target=target,
-            )
-        )
 
     if unknown:
         preview = ", ".join(sorted(unknown)[:8])
@@ -2201,16 +2677,36 @@ def plan_import(
         raise GgufError("в GGUF нет output_norm.weight: полный граф не собрать")
     if not cfg.tie_word_embeddings and ("lm_head", None, "lm_head") not in roles:
         raise GgufError("в GGUF нет output.weight, а tied-эмбеддинги выключены")
-    required = {"q_proj", "k_proj", "v_proj", "o_proj",
-                "gate_proj", "up_proj", "down_proj", "norm1", "norm2"}
+    common = {"norm1", "norm2", "gate_proj", "up_proj", "down_proj"}
+    full_required = {"q_proj", "k_proj", "v_proj", "o_proj"}
     if cfg.qk_norm:
-        required |= {"q_norm", "k_norm"}
+        full_required |= {"q_norm", "k_norm"}
+    if cfg.attn_output_gate:
+        full_required |= {"attn_gate"}
+    linear_required = {
+        "q_proj", "k_proj", "v_proj", "o_proj",
+        "conv_q", "conv_k", "conv_v", "z_proj",
+        "a_proj", "beta_proj", "a_log", "dt_bias", "norm_w",
+    }
     for index in range(cfg.n_layers):
+        required = common | (
+            linear_required if cfg.layer_type(index) == "linear_attention"
+            else full_required
+        )
         missing = sorted(required - layer_keys.get(index, set()))
         if missing:
             raise GgufError(
-                f"слой {index}: нет тензоров {', '.join(missing)} — "
-                "манифест был бы неполным"
+                f"слой {index} ({cfg.layer_type(index)}): нет тензоров "
+                f"{', '.join(missing)} — манифест был бы неполным"
+            )
+        extra = sorted(layer_keys.get(index, set()) - required - {
+            "q_bias", "k_bias", "v_bias", "o_bias",
+            "gate_bias", "up_bias", "down_bias",
+        })
+        if extra:
+            raise GgufError(
+                f"слой {index} ({cfg.layer_type(index)}): лишние тензоры "
+                f"{', '.join(extra)} — раскладка слоя не сходится"
             )
     plans.sort(key=_role_order)
     return plans
@@ -2227,6 +2723,10 @@ def _expected_shape(
         return (cfg.vocab, cfg.hidden)
     if key in ("q_norm", "k_norm"):
         return (cfg.head_dim,)
+    # Векторы гибрида проверяем до суффикса `_bias`: dt_bias оканчивается на
+    # `_bias`, но это не bias линейного слоя (0243).
+    if key in ("a_log", "dt_bias"):
+        return (cfg.linear_n_value_heads,)
     if key.endswith("_bias"):
         dims = {
             "q_bias": cfg.q_dim, "k_bias": cfg.kv_dim, "v_bias": cfg.kv_dim,
@@ -2236,11 +2736,40 @@ def _expected_shape(
         return (dims[key],)
     if key in ("norm1", "norm2"):
         return (cfg.hidden,)
+    # --- гибрид (0243) ----------------------------------------------------
+    if key in ("conv_q", "conv_k", "conv_v"):
+        width = {
+            "conv_q": cfg.linear_key_dim,
+            "conv_k": cfg.linear_key_dim,
+            "conv_v": cfg.linear_value_dim,
+        }[key]
+        return (width, cfg.linear_conv_kernel)
+    if key == "z_proj":
+        return (cfg.linear_value_dim, cfg.hidden)
+    if key in ("a_proj", "beta_proj"):
+        return (cfg.linear_n_value_heads, cfg.hidden)
+    if key == "norm_w":
+        return (cfg.linear_value_head_dim,)
+    if key == "attn_gate":
+        return (cfg.q_dim, cfg.hidden)
+    linear = layer is not None and cfg.layer_type(layer) == "linear_attention"
     dims = {
-        "q_proj": (cfg.q_dim, cfg.hidden),
-        "k_proj": (cfg.kv_dim, cfg.hidden),
-        "v_proj": (cfg.kv_dim, cfg.hidden),
-        "o_proj": (cfg.hidden, cfg.q_dim),
+        "q_proj": (
+            (cfg.linear_key_dim, cfg.hidden) if linear
+            else (cfg.q_dim, cfg.hidden)
+        ),
+        "k_proj": (
+            (cfg.linear_key_dim, cfg.hidden) if linear
+            else (cfg.kv_dim, cfg.hidden)
+        ),
+        "v_proj": (
+            (cfg.linear_value_dim, cfg.hidden) if linear
+            else (cfg.kv_dim, cfg.hidden)
+        ),
+        "o_proj": (
+            (cfg.hidden, cfg.linear_value_dim) if linear
+            else (cfg.hidden, cfg.q_dim)
+        ),
         "gate_proj": (cfg.intermediate, cfg.hidden),
         "up_proj": (cfg.intermediate, cfg.hidden),
         "down_proj": (cfg.hidden, cfg.intermediate),
@@ -2401,13 +2930,17 @@ def import_gguf(
     # хранение (kind 6/7, ADR 0018): если все Linear/lm_head — Q4_K/Q6_K и
     # оценка влезает в 4 ГиБ, переквантования нет вообще (rel-RMS 0).
     auto_kind = q4_kind == "auto"
-    if fmt == "q4" and q4_kind in ("auto", "q4_k"):
+    plans = None
+    if fmt == "q4" and q4_kind in ("auto", "q4_k", "mixed"):
         native_plans = plan_import(
-            gguf, cfg, fmt=fmt, embed_mode=embed_mode, q4_kind="q4_k"
+            gguf, cfg, fmt=fmt, embed_mode=embed_mode, q4_kind="mixed"
         )
         mixed = [plan.gguf_name for plan in native_plans if plan.target == "q4"]
         native_bytes = estimate_container_bytes(
             native_plans, q4_asym=False, scale_dtype=q4_scale_dtype
+        )
+        mixed_bytes = estimate_container_bytes(
+            native_plans, q4_asym=True, scale_dtype=q4_scale_dtype
         )
         if q4_kind == "q4_k":
             if mixed:
@@ -2416,7 +2949,7 @@ def import_gguf(
                     + ", ".join(mixed[:5])
                     + (" и ещё %d" % (len(mixed) - 5) if len(mixed) > 5 else "")
                     + f". Нативно копируются только Q4_K/Q6_K; для {mixed[0]} "
-                    "нужен --q4-kind q4_1|q4_0 (с переквантованием)"
+                    "нужен --q4-kind mixed|q4_1|q4_0 (с переквантованием)"
                 )
             if native_bytes + CONTAINER_MARGIN > CONTAINER_LIMIT:
                 raise GgufError(
@@ -2425,6 +2958,14 @@ def import_gguf(
                     f"{CONTAINER_LIMIT / 2**30:.0f} ГиБ (ADR 0016, u32-смещения)"
                     "; для 7B Q4_K_M нативное хранение не влезает — используйте "
                     "--q4-kind q4_1 (fp16-масштабы) или дождитесь u64-смещений"
+                )
+            plans = native_plans
+        elif q4_kind == "mixed":
+            if mixed_bytes + CONTAINER_MARGIN > CONTAINER_LIMIT:
+                raise GgufError(
+                    f"q4_kind=mixed: оценка контейнера "
+                    f"{mixed_bytes / 2**30:.2f} ГиБ > "
+                    f"{CONTAINER_LIMIT / 2**30:.0f} ГиБ (ADR 0016)"
                 )
             plans = native_plans
         elif not mixed and native_bytes + CONTAINER_MARGIN <= CONTAINER_LIMIT:
@@ -2436,10 +2977,27 @@ def import_gguf(
                 f"≤ {CONTAINER_LIMIT / 2**30:.0f} ГиБ — переквантования нет",
                 file=sys.stderr,
             )
+        elif (
+            mixed
+            and any(plan.target in NATIVE_TARGETS for plan in native_plans)
+            and mixed_bytes + CONTAINER_MARGIN <= CONTAINER_LIMIT
+        ):
+            # Q4_K_M-файл с частью Q5_K (Unsloth Qwen3.5): Q4_K/Q6_K копируем
+            # нативно, Q5_K/Q8_0 переквантовываем в Q4_1. Это и быстрее
+            # (2,2 млрд значений не проходят через Python), и точнее.
+            q4_kind = "mixed"
+            plans = native_plans
+            print(
+                f"gguf_import: q4_kind=auto → mixed: {len(mixed)} матриц не "
+                f"Q4_K/Q6_K (Q5_K/Q8_0) → Q4_1; остальные нативно; оценка "
+                f"{mixed_bytes / 2**30:.2f} ГиБ ≤ "
+                f"{CONTAINER_LIMIT / 2**30:.0f} ГиБ",
+                file=sys.stderr,
+            )
     if fmt != "q4":
         # Тритовый экспорт: Q4-виды не участвуют, план один.
         plans = plan_import(gguf, cfg, fmt=fmt, embed_mode=embed_mode)
-    if fmt == "q4" and q4_kind in ("auto", "q4_1", "q4_0"):
+    if fmt == "q4" and plans is None and q4_kind in ("auto", "q4_1", "q4_0"):
         plans = plan_import(gguf, cfg, fmt=fmt, embed_mode=embed_mode)
         asym_bytes = estimate_container_bytes(
             plans, q4_asym=True, scale_dtype=q4_scale_dtype
@@ -2487,7 +3045,7 @@ def import_gguf(
                 f"{hint}",
                 file=sys.stderr,
             )
-    q4_asym = q4_kind == "q4_1"
+    q4_asym = q4_kind in ("q4_1", "mixed")
 
     out = Path(out_dir).expanduser()
     if out.exists():
@@ -2532,6 +3090,29 @@ def import_gguf(
             return None
         return stats_by_role.setdefault(role, _Stats())
 
+    q4_label = "q4_1" if q4_asym else "q4_0"
+
+    def _plan_values(plan: PlannedTensor):
+        """Значения плана кусками с учётом перестановки строк (0243)."""
+        cols = plan.shape[-1]
+        for row0, nrows in _row_chunks(plan):
+            yield from gguf.iter_tensor_chunks(
+                plan.info, nrows * cols, start_value=row0 * cols
+            )
+
+    def _row_chunks(plan: PlannedTensor) -> tuple[tuple[int, int], ...]:
+        """Куски строк (start_row, n_rows) в порядке записи в контейнер.
+
+        Обычный тензор — один кусок (учёт value_start среза qkv/conv);
+        attn_q с выходным гейтом — 256-строчные куски q/gate по головам.
+        """
+        if plan.row_chunks:
+            return plan.row_chunks
+        cols = plan.shape[-1]
+        if not cols:
+            return ((0, 1),)
+        return ((plan.value_start // cols, plan.n_values // cols),)
+
     def _entry(plan: PlannedTensor, offset: int, length: int, kind: str) -> dict:
         in_q4_file = kind in ("q4", "q4_k", "q6_k")
         return {
@@ -2543,7 +3124,7 @@ def import_gguf(
             "kind": kind,
             "dtype": (
                 kind if kind in ("q4_k", "q6_k")
-                else q4_kind if kind == "q4" else "trit"
+                else q4_label if kind == "q4" else "trit"
             ),
             "offset": offset,
             "length": length,
@@ -2565,22 +3146,19 @@ def import_gguf(
                 encoder = _NativeBlockEncoder(
                     native_kind, collect_stats=stats
                 )
-                need_values = plan.n_values
-                for raw in gguf.iter_tensor_raw_chunks(plan.info):
-                    if need_values <= 0:
-                        break
-                    take = min(
-                        len(raw),
-                        need_values // Q4K_BLOCK_VALUES * (
-                            Q4K_BLOCK_BYTES if native_kind == "q4_k"
-                            else Q6K_BLOCK_BYTES
-                        ),
-                    )
-                    encoder.add_raw(raw[:take], plan.gguf_name)
-                    need_values -= (
-                        take // (Q4K_BLOCK_BYTES if native_kind == "q4_k"
-                                 else Q6K_BLOCK_BYTES)
-                    ) * Q4K_BLOCK_VALUES
+                cols = plan.shape[-1]
+                block_bytes = (
+                    Q4K_BLOCK_BYTES if native_kind == "q4_k" else Q6K_BLOCK_BYTES
+                )
+                row_bytes = cols // Q4K_BLOCK_VALUES * block_bytes
+                for row0, nrows in _row_chunks(plan):
+                    for raw in gguf.iter_tensor_raw_chunks(
+                        plan.info,
+                        start_byte=row0 * row_bytes,
+                        length=nrows * row_bytes,
+                    ):
+                        encoder.add_raw(raw, plan.gguf_name)
+                need_values = 0
                 if need_values != 0:
                     raise GgufError(
                         f"{plan.gguf_name}: прочитано меньше блоков, чем "
@@ -2613,7 +3191,7 @@ def import_gguf(
                     "q4", collect_stats=stats, scale_dtype=q4_scale_dtype,
                     asymmetric=q4_asym,
                 )
-                for chunk in gguf.iter_tensor_chunks(plan.info, plan.n_values):
+                for chunk in _plan_values(plan):
                     encoder.add_values(chunk)
                 q4_sink.align(32)
                 length = encoder.write_to(q4_sink, magic=encoder.magic)
@@ -2639,7 +3217,7 @@ def import_gguf(
                     # теряет слишком много: см. docstring _TritEncoder.
                     scale_rule="mean" if plan.role == "embed" else "absmax",
                 )
-                for chunk in gguf.iter_tensor_chunks(plan.info, plan.n_values):
+                for chunk in _plan_values(plan):
                     encoder.add_values(chunk)
                 trit_sink.align(32)
                 length = encoder.write_to(trit_sink)
@@ -2664,7 +3242,7 @@ def import_gguf(
                     )
             elif plan.target == "int8":
                 encoder = _SegmentEncoder("int8", collect_stats=stats)
-                for chunk in gguf.iter_tensor_chunks(plan.info, plan.n_values):
+                for chunk in _plan_values(plan):
                     encoder.add_values(chunk)
                 non_sink.align(32)
                 length = encoder.write_to(non_sink, magic=INT8_MAGIC, flags=0x01)
@@ -2695,7 +3273,7 @@ def import_gguf(
                 role_stats = _role_stats(plan.role)
                 non_sink.align(32)
                 start = non_sink.offset
-                for chunk in gguf.iter_tensor_chunks(plan.info, plan.n_values):
+                for chunk in _plan_values(plan):
                     _write_plain_tensor(non_sink, plan, chunk, role_stats)
                 length = non_sink.offset - start
                 fp_params += plan.n_values
@@ -2863,7 +3441,7 @@ def import_gguf(
     }
     scale_label = "f32" if q4_scale_dtype == "float32" else "f16"
     q4_section = None
-    if q4_path is not None and q4_kind == "q4_k":
+    if q4_path is not None and q4_kind in ("q4_k", "mixed"):
         native_entries = [
             entry for entry in segment_entries
             if entry.get("kind") in ("q4_k", "q6_k")
@@ -2871,8 +3449,12 @@ def import_gguf(
         q4_section = {
             "file": Q4_FILE,
             "kind": 6,
-            "kinds": {"q4_k": 6, "q6_k": 7},
-            "native": True,
+            "kinds": (
+                {"q4_k": 6, "q6_k": 7, "q4_1": 5} if q4_asym
+                else {"q4_k": 6, "q6_k": 7}
+            ),
+            "native": not q4_asym,
+            "mixed": bool(q4_asym),
             "block_size": Q4K_BLOCK_VALUES,
             "segment": {
                 "magic": ["Q4K ", "Q6K "],
@@ -2893,8 +3475,19 @@ def import_gguf(
             "q6k_tensors": sum(
                 1 for entry in native_entries if entry["kind"] == "q6_k"
             ),
-            "rel_rms": 0.0,
-            "note": "переквантования нет: rel-RMS к весам GGUF = 0",
+            "rel_rms": 0.0 if not q4_asym else None,
+            "asymmetric": bool(q4_asym),
+            "scale_dtype": q4_scale_dtype,
+            "n_q4_1": sum(
+                1 for entry in segment_entries if entry.get("kind") == "q4"
+            ),
+            "note": (
+                "переквантования нет: rel-RMS к весам GGUF = 0"
+                if not q4_asym else
+                "смешанный контейнер: Q4_K/Q6_K скопированы байт-в-байт "
+                "(rel-RMS 0), матрицы Q5_K/Q8_0 переквантованы в Q4_1 "
+                "(min на группу 32)"
+            ),
         }
     elif q4_path is not None:
         q4_section = {
@@ -3207,7 +3800,7 @@ def _verify_q4_file(
                 block_bytes = (
                     Q4K_BLOCK_BYTES if native_kind == "q4_k" else Q6K_BLOCK_BYTES
                 )
-                expected_magic = Q4K_MAGIC if native_kind == "q4_k" else Q6K_MAGIC
+                native_magic = Q4K_MAGIC if native_kind == "q4_k" else Q6K_MAGIC
                 offset = int(entry["q4_offset"])
                 length = int(entry["q4_length"])
                 if offset < 0 or length < Q4K_HEADER_SIZE or offset + length > size:
@@ -3222,10 +3815,10 @@ def _verify_q4_file(
                 reserved = header[5]
                 n_values = struct.unpack_from("<Q", header, 6)[0]
                 n_blocks = struct.unpack_from("<I", header, 14)[0]
-                if magic != expected_magic or version != Q4K_VERSION:
+                if magic != native_magic or version != Q4K_VERSION:
                     raise GgufError(
                         f"{entry['name']}: чужой заголовок {magic!r}/{version} "
-                        f"(ожидался {expected_magic!r}/{Q4K_VERSION})"
+                        f"(ожидался {native_magic!r}/{Q4K_VERSION})"
                     )
                 if reserved != 0:
                     raise GgufError(
@@ -3520,10 +4113,11 @@ def build_parser() -> argparse.ArgumentParser:
         default="auto",
         help="вид Q4-сегмента: auto (по умолчанию) — q4_k, если все "
              "Linear/lm_head в источнике Q4_K/Q6_K и контейнер влезает в "
-             "4 ГиБ (3B: переквантования нет), иначе q4_1 (влезает) или q4_0 "
-             "(7B: Q4_1 даёт 106 %% предела); q4_k — нативные блоки GGML "
-             "(kind 6/7, rel-RMS 0); q4_1 — min на группу 32; q4_0 — "
-             "симметричный",
+             "4 ГиБ (3B: переквантования нет); mixed — Q4_K/Q6_K нативно, "
+             "Q5_K/Q8_0 в Q4_1 (Q4_K_M-файлы вроде Qwen3.5-4B); иначе q4_1 "
+             "(влезает) или q4_0 (7B: Q4_1 даёт 106 %% предела); q4_k — "
+             "нативные блоки GGML (kind 6/7, rel-RMS 0); q4_1 — min на группу "
+             "32; q4_0 — симметричный",
     )
     imp.add_argument(
         "--embed", choices=("int8", "trit", "fp16", "fp32", "float16", "float32"),
@@ -3581,6 +4175,11 @@ def _print_result(result: ImportResult) -> None:
             f"{q4['q6k_tensors']}): {q4['params'] / 1e6:.1f} МЭ, "
             f"q4.bin {_human_bytes(result.q4_bytes)}"
         )
+        if q4.get("mixed"):
+            print(
+                "  смешанный: часть матриц (Q5_K/Q8_0) переквантована в Q4_1 "
+                "с min на группу 32 — см. q4.mixed в манифесте"
+            )
     elif q4:
         kind = "Q4_1 (asym, min на группу)" if q4["asymmetric"] else "Q4_0 (sym)"
         print(
