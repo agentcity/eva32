@@ -18,6 +18,10 @@ enum ChatEvent: Sendable, Equatable {
     /// сказка звучит двумя голосами. Сервер ставит `silent: true` в `delta`
     /// и `done`; событие приходит раньше первого `delta`.
     case silent(Bool)
+    /// Намерение сервера, которое исполняет устройство (ADR 0024):
+    /// музыка, запись сказки, громкость. `ActionExecutor` выполняет его и
+    /// возвращает факт на `POST /api/action/result`.
+    case action(ActionCommand)
     /// Короткая строка метрик из `done` (время, ток/с) для статуса.
     case stats(String)
     case failed(String)
@@ -171,6 +175,12 @@ final class ChatSession {
             }
             let alt = (object["alt"] as? String) ?? ""
             return [.image(url: url, alt: alt)]
+        case "action":
+            // Без `id` действие нельзя ни исполнить идемпотентно, ни
+            // отчитаться за него — сервер такой пакет не присылает, а если
+            // прислал, пропуск честнее выдуманного id.
+            guard let command = ActionCommand.parse(object) else { return [] }
+            return [.action(command)]
         case "done":
             var events = silentEvent(in: object)
             if isPluginDone(object) { events.append(.pluginAnswer) }

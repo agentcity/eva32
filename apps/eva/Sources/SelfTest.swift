@@ -24,6 +24,7 @@ enum SelfTest {
         case compact
         case images
         case pauses
+        case actions
         case version
     }
 
@@ -54,6 +55,8 @@ enum SelfTest {
             return await runImages()
         case .pauses:
             return await runPauses()
+        case .actions:
+            return await runActions()
         case .version:
             print("EVA voice app 0.1.0 (Swift 6.2, AppKit/SwiftUI-free)")
             return 0
@@ -105,6 +108,11 @@ enum SelfTest {
                 print(String(
                     format: "[%6.2f с] plugin: ответ плагина — паузы сказки (0230)",
                     elapsed
+                ))
+            case .action(let command):
+                print(String(
+                    format: "[%6.2f с] action: %@ id=%@ (исполняет устройство)",
+                    elapsed, command.kind, command.id
                 ))
             case .silent(let flag):
                 silent = silent || flag
@@ -1532,6 +1540,451 @@ enum SelfTest {
         return failures == 0 ? 0 : 1
     }
 
+    // MARK: - Действия сервера (ADR 0024)
+
+    /// Проверяет без настоящего звука, Music.app и сети: разбор всех `action`,
+    /// идемпотентность по `id`, TCC-отказ, отчёт на `/api/action/result`
+    /// (мок URLSession), состояние `/api/audio/state`, остановку обоих
+    /// плееров и неизвестный `kind`.
+    @MainActor
+    private static func runActions() async -> Int32 {
+        var failures = 0
+        func check(_ name: String, _ ok: Bool, _ detail: String = "") {
+            print((ok ? "OK   " : "FAIL ") + name + (detail.isEmpty ? "" : " — " + detail))
+            fflush(stdout)
+            if !ok { failures += 1 }
+        }
+
+        func command(_ line: String) -> ActionCommand? {
+            guard case .action(let command)? = ChatSession.parse(line: line).first else {
+                return nil
+            }
+            return command
+        }
+
+        // 1. Разбор всех видов action.
+        let play = command(
+            #"data: {"type":"action","side":0,"kind":"music.play","value":"Кино","url":null,"rate":0.9,"id":"a-1"}"#
+        )
+        check("music.play: kind/value/rate/id",
+              play == ActionCommand(id: "a-1", kind: "music.play", value: "Кино", rate: 0.9),
+              "\(String(describing: play))")
+        let audioPlay = command(
+            #"data: {"type":"action","side":0,"kind":"audio.play","url":"/media/fairy-tales/audio/teremok.mp3","rate":0.9,"id":"a-8"}"#
+        )
+        check("audio.play: url/rate",
+              audioPlay == ActionCommand(
+                  id: "a-8",
+                  kind: "audio.play",
+                  url: "/media/fairy-tales/audio/teremok.mp3",
+                  rate: 0.9
+              ),
+              "\(String(describing: audioPlay))")
+        for kind in [
+            "music.pause", "music.next", "music.prev", "music.stop",
+            "music.volume", "audio.stop",
+        ] {
+            let parsed = command(
+                #"data: {"type":"action","side":0,"kind":"\#(kind)","value":"up","id":"a-x"}"#
+            )
+            check("\(kind): разобран", parsed?.kind == kind && parsed?.id == "a-x",
+                  "\(String(describing: parsed))")
+        }
+        check("неизвестный kind тоже доходит до исполнителя",
+              command(
+                  #"data: {"type":"action","side":0,"kind":"weather.rain","id":"a-9"}"#
+              )?.kind == "weather.rain")
+        check("без id действие не исполняется (нечем отчитаться)",
+              command(#"data: {"type":"action","side":0,"kind":"music.play"}"#) == nil)
+        check("id числом принимается",
+              command(#"data: {"type":"action","side":0,"kind":"music.stop","id":7}"#)?.id
+                == "7")
+        check("вторая колонка игнорируется",
+              command(
+                  #"data: {"type":"action","side":1,"kind":"music.play","id":"b-1"}"#
+              ) == nil)
+        check("value числом превращается в строку",
+              command(
+                  #"data: {"type":"action","side":0,"kind":"music.volume","value":55,"id":"v-1"}"#
+              )?.value == "55")
+        check("rate по умолчанию — 1",
+              command(
+                  #"data: {"type":"action","side":0,"kind":"audio.play","url":"/m/a.mp3","id":"r-1"}"#
+              )?.rate == 1.0)
+        check("битый JSON не роняет разбор action",
+              command(#"data: {"type":"action","kind":"music.play","id":"#) == nil)
+
+        // 2. Правила URL и скорости.
+        let base = URL(string: "http://127.0.0.1:8765")!
+        check("относительный URL записи — от сервера",
+              ActionExecutor.audioURL("/media/a.mp3", base: base)?.absoluteString
+                == "http://127.0.0.1:8765/media/a.mp3")
+        check("абсолютный http URL не переписывается",
+              ActionExecutor.audioURL("https://example.com/a.mp3", base: base)?.absoluteString
+                == "https://example.com/a.mp3")
+        check("file:// и javascript: отброшены",
+              ActionExecutor.audioURL("file:///etc/passwd", base: base) == nil
+                && ActionExecutor.audioURL("javascript:alert(1)", base: base) == nil)
+        check("относительный URL без сервера — nil",
+              ActionExecutor.audioURL("/media/a.mp3", base: nil) == nil)
+        check("скорость 0,9 сохраняется", ActionExecutor.playbackRate(0.9) == 0.9)
+        check("скорость 0,1 поднимается до 0,5", ActionExecutor.playbackRate(0.1) == 0.5)
+        check("скорость 3 опускается до 2", ActionExecutor.playbackRate(3) == 2)
+        check("нулевая скорость — обычная", ActionExecutor.playbackRate(0) == 1)
+        check("0,9 печатается по-русски",
+              ActionExecutor.formattedRate(0.9) == "0,9",
+              ActionExecutor.formattedRate(0.9))
+
+        // 3. Моки: Music.app, громкость, запись и сеть отчётов.
+        let music = FakeActionMusic()
+        let volume = FakeActionVolume()
+        let audio = FakeActionAudio()
+        var reports: [[String: Any]] = []
+        var reportRequests: [URLRequest] = []
+        var states: [[String]] = []
+        var stateBodies: [[String: Any]] = []
+        var ui: [(String, Bool)] = []
+        let executor = ActionExecutor(
+            music: music,
+            volume: volume,
+            audio: audio,
+            reportSender: { request in
+                reportRequests.append(request)
+                if let body = request.httpBody,
+                   let object = try? JSONSerialization.jsonObject(with: body) as? [String: Any]
+                {
+                    reports.append(object)
+                }
+                return nil
+            },
+            stateSender: { request in
+                if let body = request.httpBody,
+                   let object = try? JSONSerialization.jsonObject(with: body) as? [String: Any]
+                {
+                    stateBodies.append(object)
+                    if let playing = object["playing"] as? [String] {
+                        states.append(playing)
+                    }
+                }
+            }
+        )
+        executor.onStatus = { message, isError in ui.append((message, isError)) }
+
+        // music.play + отчёт.
+        await executor.handle(
+            ActionCommand(id: "a-1", kind: "music.play", value: "Кино"),
+            base: base
+        )
+        check("music.play передан в Music.app", music.calls == ["play:Кино"], "\(music.calls)")
+        let lastReport = reports.last
+        check("отчёт: id/ok/detail",
+              (lastReport?["id"] as? String) == "a-1"
+                && (lastReport?["ok"] as? Bool) == true
+                && ((lastReport?["detail"] as? String) ?? "").contains("играет"),
+              "\(String(describing: lastReport))")
+        check("отчёт: POST /api/action/result",
+              reportRequests.last?.url?.path == "/api/action/result"
+                && reportRequests.last?.httpMethod == "POST",
+              reportRequests.last?.url?.absoluteString ?? "?")
+        check("отчёт: таймаут 3 с", reportRequests.last?.timeoutInterval == 3,
+              "\(reportRequests.last?.timeoutInterval ?? -1)")
+        check("состояние: музыка → [\"music\"]", states.last == ["music"], "\(states)")
+        check("состояние: by=device",
+              stateBodies.last?["by"] as? String == "device")
+
+        // Идемпотентность: тот же id второй раз — ни Music, ни отчёта.
+        let plays = music.calls.count
+        let reportCount = reports.count
+        await executor.handle(
+            ActionCommand(id: "a-1", kind: "music.play", value: "Кино"),
+            base: base
+        )
+        check("повтор id не запускает музыку второй раз",
+              music.calls.count == plays && reports.count == reportCount,
+              "вызовов \(music.calls.count), отчётов \(reports.count)")
+
+        // music.volume / пауза / next / stop.
+        await executor.handle(
+            ActionCommand(id: "a-2", kind: "music.volume", value: "up"),
+            base: base
+        )
+        check("music.volume → системная громкость", volume.values == ["up"], "\(volume.values)")
+        await executor.handle(
+            ActionCommand(id: "a-3", kind: "music.pause"),
+            base: base
+        )
+        check("music.pause вызван и состояние пустое",
+              music.calls.last == "pause" && states.last?.isEmpty == true, "\(states)")
+        await executor.handle(
+            ActionCommand(id: "a-4", kind: "music.next"),
+            base: base
+        )
+        check("music.next включает состояние музыки",
+              music.calls.last == "next" && states.last == ["music"])
+        await executor.handle(
+            ActionCommand(id: "a-5", kind: "music.stop"),
+            base: base
+        )
+        check("music.stop выключает состояние",
+              music.calls.last == "stop" && states.last?.isEmpty == true)
+
+        // audio.play: относительный URL, скорость, состояние.
+        audio.playResult = .success("играет запись (скорость 0,9)")
+        await executor.handle(
+            ActionCommand(
+                id: "a-8",
+                kind: "audio.play",
+                url: "/media/fairy-tales/audio/teremok.mp3",
+                rate: 0.9
+            ),
+            base: base
+        )
+        check("audio.play получил абсолютный URL",
+              audio.playURLs.last?.absoluteString
+                == "http://127.0.0.1:8765/media/fairy-tales/audio/teremok.mp3",
+              audio.playURLs.last?.absoluteString ?? "?")
+        check("audio.play получил rate 0,9", audio.rates.last == 0.9, "\(audio.rates)")
+        check("состояние: запись → [\"audio\"]", states.last == ["audio"], "\(states)")
+        await executor.handle(
+            ActionCommand(id: "a-10", kind: "audio.stop"),
+            base: base
+        )
+        check("audio.stop остановил запись и очистил состояние",
+              audio.stopCalls == 1 && states.last?.isEmpty == true,
+              "stop=\(audio.stopCalls), state=\(String(describing: states.last))")
+
+        // Новая запись не открылась: прошлая уже остановлена, состояние — не
+        // «играет», иначе микрофон останется заглушённым навсегда.
+        await executor.handle(
+            ActionCommand(id: "a-audio-ok", kind: "audio.play", url: "/media/a.mp3"),
+            base: base
+        )
+        audio.playResult = .failure("файл не открылся: битый поток")
+        await executor.handle(
+            ActionCommand(id: "a-audio-fail", kind: "audio.play", url: "/media/b.mp3"),
+            base: base
+        )
+        check("ошибка новой записи очищает состояние",
+              (reports.last?["ok"] as? Bool) == false && states.last?.isEmpty == true,
+              "state=\(String(describing: states.last))")
+        audio.playResult = .success("играет запись")
+
+        // Музыка + запись одновременно: стоп музыки не гасит запись.
+        await executor.handle(
+            ActionCommand(id: "a-11", kind: "music.play", value: "Кино"),
+            base: base
+        )
+        await executor.handle(
+            ActionCommand(id: "a-12", kind: "audio.play", url: "/media/a.mp3"),
+            base: base
+        )
+        check("музыка и запись вместе", states.last == ["music", "audio"], "\(states)")
+        await executor.handle(
+            ActionCommand(id: "a-13", kind: "music.stop"),
+            base: base
+        )
+        check("стоп музыки оставляет запись", states.last == ["audio"], "\(states)")
+        await executor.handle(
+            ActionCommand(id: "a-14", kind: "audio.stop"),
+            base: base
+        )
+        check("после стопа записи — тишина", states.last?.isEmpty == true)
+
+        // 4. Отказ TCC — мок: ok:false, честный текст в detail, UI и журнале.
+        music.playResult = .failure(ActionTexts.permission)
+        await executor.handle(
+            ActionCommand(id: "a-tcc", kind: "music.play", value: "Кино"),
+            base: base
+        )
+        check("TCC: ok:false и текст про автоматизацию",
+              (reports.last?["ok"] as? Bool) == false
+                && ((reports.last?["detail"] as? String) ?? "").contains(
+                    "macOS не разрешила управлять Music.app"
+                ),
+              "\(String(describing: reports.last))")
+        check("TCC: ошибка показана в UI", ui.last?.1 == true,
+              "\(String(describing: ui.last))")
+        check("TCC: классификация -1743",
+              MusicAppController.errorDetail(
+                  stderr: "execution error: Not authorized to send Apple events. (-1743)",
+                  status: 1
+              ) == ActionTexts.permission)
+        check("TCC: классификация -10004",
+              MusicAppController.errorDetail(stderr: "Error: -10004", status: 1)
+                == ActionTexts.permission)
+        check("TCC: обычная ошибка не выдаёт себя за отказ прав",
+              !MusicAppController.errorDetail(stderr: "boom", status: 1)
+                .contains("не разрешила"))
+
+        // 5. Неизвестный kind: отчёт ok:false, плееры не трогаем.
+        music.playResult = .success("играет «Кино»")
+        let audioStopsBeforeUnknown = audio.stopCalls
+        await executor.handle(
+            ActionCommand(id: "a-unknown", kind: "weather.rain", value: "дождь"),
+            base: base
+        )
+        check("неизвестный kind → ok:false «неизвестное действие»",
+              (reports.last?["ok"] as? Bool) == false
+                && ((reports.last?["detail"] as? String) ?? "").contains(
+                    "неизвестное действие «weather.rain»"
+                ),
+              "\(String(describing: reports.last))")
+        check("неизвестный kind не запускает плееры",
+              audio.stopCalls == audioStopsBeforeUnknown)
+
+        // 6. Битый URL: честная ошибка, запись не начинается.
+        let audioPlays = audio.playURLs.count
+        await executor.handle(
+            ActionCommand(id: "a-badurl", kind: "audio.play", url: "file:///etc/passwd"),
+            base: base
+        )
+        check("битый URL → ok:false и запись не запущена",
+              (reports.last?["ok"] as? Bool) == false
+                && ((reports.last?["detail"] as? String) ?? "").contains("битый URL")
+                && audio.playURLs.count == audioPlays,
+              "\(String(describing: reports.last))")
+
+        // 7. Ошибка отчёта не ломает действие и UI.
+        let failing = ActionExecutor(
+            music: music,
+            volume: volume,
+            audio: audio,
+            reportSender: { _ in "сеть: тест" },
+            stateSender: { _ in }
+        )
+        let failingPlays = music.calls.count
+        await failing.handle(
+            ActionCommand(id: "a-report-down", kind: "music.play", value: "Кино"),
+            base: base
+        )
+        check("отчёт не ушёл — действие всё равно исполнено",
+              music.calls.count == failingPlays + 1)
+
+        // 8. «Стоп, Ева» гасит и Music.app, и запись.
+        await executor.handle(
+            ActionCommand(id: "a-stop-music", kind: "music.play", value: "Кино"),
+            base: base
+        )
+        await executor.handle(
+            ActionCommand(id: "a-stop-audio", kind: "audio.play", url: "/media/a.mp3"),
+            base: base
+        )
+        let musicStops = music.stopCalls
+        let audioStops = audio.stopCalls
+        await executor.stopAll()
+        check("стоп: Music.app остановлена", music.stopCalls == musicStops + 1,
+              "stop=\(music.stopCalls)")
+        check("стоп: запись остановлена", audio.stopCalls >= audioStops + 1,
+              "stop=\(audio.stopCalls)")
+        check("стоп: состояние пустое", states.last?.isEmpty == true, "\(states)")
+
+        // 8b. Тот же стоп, но синхронный — именно его зовёт `AnswerController`.
+        let syncMusic = FakeActionMusic()
+        let syncAudio = FakeActionAudio()
+        let sync = ActionExecutor(
+            music: syncMusic,
+            volume: FakeActionVolume(),
+            audio: syncAudio,
+            reportSender: { _ in nil },
+            stateSender: { _ in }
+        )
+        await sync.handle(
+            ActionCommand(id: "sync-1", kind: "music.play", value: "Кино"),
+            base: base
+        )
+        await sync.handle(
+            ActionCommand(id: "sync-2", kind: "audio.play", url: "/media/a.mp3"),
+            base: base
+        )
+        sync.stop()
+        try? await Task.sleep(nanoseconds: 300_000_000)
+        check("синхронный стоп гасит запись сразу, музыку — в фоне",
+              syncAudio.stopCalls >= 1 && syncMusic.stopCalls == 1,
+              "audio=\(syncAudio.stopCalls), music=\(syncMusic.stopCalls)")
+
+        // 9. Окно последних 64 id.
+        var recent = RecentActionIDs()
+        for index in 1...65 { _ = recent.insert("a-\(index)") }
+        check("хранятся последние 64 id", recent.ids.count == 64, "\(recent.ids.count)")
+        check("повтор из окна игнорируется", !recent.insert("a-2"))
+        check("вытесненный id исполняется снова", recent.insert("a-1"))
+
+        // 9b. Окно идемпотентности — на ответ: сервер нумерует a-1 заново.
+        let scopedMusic = FakeActionMusic()
+        let scoped = ActionExecutor(
+            music: scopedMusic,
+            volume: FakeActionVolume(),
+            audio: FakeActionAudio()
+        )
+        await scoped.handle(
+            ActionCommand(id: "a-1", kind: "music.play", value: "Кино"),
+            base: base
+        )
+        let scopedPlays = scopedMusic.calls.count
+        scoped.beginAnswer()
+        await scoped.handle(
+            ActionCommand(id: "a-1", kind: "music.play", value: "Кино"),
+            base: base
+        )
+        check("новый ответ: тот же a-1 исполняется снова",
+              scopedMusic.calls.count == scopedPlays + 1,
+              "\(scopedMusic.calls)")
+
+        // 10. Очередь: действия из одной пачки не обгоняют друг друга.
+        let queuedMusic = FakeActionMusic()
+        queuedMusic.playDelay = 0.2
+        let queued = ActionExecutor(
+            music: queuedMusic,
+            volume: FakeActionVolume(),
+            audio: FakeActionAudio(),
+            reportSender: { _ in nil },
+            stateSender: { _ in }
+        )
+        queued.enqueue(
+            ActionCommand(id: "q-1", kind: "music.play", value: "Кино"),
+            base: base
+        )
+        queued.enqueue(ActionCommand(id: "q-2", kind: "music.pause"), base: base)
+        try? await Task.sleep(nanoseconds: 600_000_000)
+        check("очередь: play завершается раньше следующего pause",
+              queuedMusic.completions == ["play", "pause"],
+              "\(queuedMusic.completions)")
+
+        // 11. «Стоп» выбрасывает ещё не начатые действия.
+        let stoppedMusic = FakeActionMusic()
+        stoppedMusic.playDelay = 0.2
+        let stopped = ActionExecutor(
+            music: stoppedMusic,
+            volume: FakeActionVolume(),
+            audio: FakeActionAudio(),
+            reportSender: { _ in nil },
+            stateSender: { _ in }
+        )
+        stopped.enqueue(
+            ActionCommand(id: "s-1", kind: "music.play", value: "Кино"),
+            base: base
+        )
+        await stopped.stopAll()
+        try? await Task.sleep(nanoseconds: 350_000_000)
+        check("стоп до начала действия — музыка не запускается",
+              stoppedMusic.calls.isEmpty, "\(stoppedMusic.calls)")
+
+        // 12. Настоящий AVAudioPlayer: недоступный URL — «файл не открылся»,
+        // без зависания и без звука.
+        let device = ActionAudioDevice()
+        let started = Date()
+        let dead = await device.play(
+            url: URL(string: "http://127.0.0.1:1/media/nope.mp3")!,
+            rate: 0.9
+        )
+        check("запись по мёртвому URL — ok:false «файл не открылся»",
+              !dead.ok && dead.detail.contains("файл не открылся"),
+              String(format: "%.2f с, %@", Date().timeIntervalSince(started), dead.detail))
+
+        print(failures == 0 ? "все проверки действий прошли" : "провалено: \(failures)")
+        return failures == 0 ? 0 : 1
+    }
+
     // MARK: - Значения
 
     /// Прокрутить главный run loop: WindowServer-транзакции (показ окна, смена
@@ -1558,5 +2011,86 @@ enum SelfTest {
             return model
         }
         return Settings.shared.model
+    }
+}
+
+// MARK: - Моки действий (самотест --selftest-actions)
+
+/// Music.app, который ничего не запускает: запоминает вызовы и позволяет
+/// подменить результат — так проверяются TCC-отказ и «не нашла трек».
+@MainActor
+private final class FakeActionMusic: ActionMusicControlling {
+    var calls: [String] = []
+    /// Порядок завершения: по нему видно, что очередь не пускает pause
+    /// вперёд медленного play.
+    var completions: [String] = []
+    var playResult = ActionResult.success("играет «Кино»")
+    var playDelay: TimeInterval = 0
+    var stopCalls = 0
+
+    func play(_ query: String) async -> ActionResult {
+        calls.append("play:\(query)")
+        if playDelay > 0 {
+            try? await Task.sleep(nanoseconds: UInt64(playDelay * 1_000_000_000))
+        }
+        completions.append("play")
+        return playResult
+    }
+
+    func pause() async -> ActionResult {
+        calls.append("pause")
+        completions.append("pause")
+        return .success("пауза")
+    }
+
+    func next() async -> ActionResult {
+        calls.append("next")
+        completions.append("next")
+        return .success("следующий трек")
+    }
+
+    func previous() async -> ActionResult {
+        calls.append("prev")
+        return .success("предыдущий трек")
+    }
+
+    func stop() async -> ActionResult {
+        calls.append("stop")
+        stopCalls += 1
+        return .success("музыка остановлена")
+    }
+}
+
+/// Системная громкость без osascript: значения складываются в массив.
+@MainActor
+private final class FakeActionVolume: ActionVolumeControlling {
+    var values: [String] = []
+
+    func set(_ value: String) async -> ActionResult {
+        values.append(value)
+        return .success("громкость 60")
+    }
+}
+
+/// Запись без звука: запоминает URL/скорость и считает остановки.
+@MainActor
+private final class FakeActionAudio: ActionAudioPlaying {
+    var onFinished: (() -> Void)?
+    var isPlaying = false
+    var playURLs: [URL] = []
+    var rates: [Double] = []
+    var stopCalls = 0
+    var playResult = ActionResult.success("играет запись")
+
+    func play(url: URL, rate: Double) async -> ActionResult {
+        playURLs.append(url)
+        rates.append(rate)
+        if playResult.ok { isPlaying = true }
+        return playResult
+    }
+
+    func stop() {
+        stopCalls += 1
+        isPlaying = false
     }
 }

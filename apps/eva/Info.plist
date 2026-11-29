@@ -30,6 +30,8 @@
 	<string>EVA32, локальный голосовой ассистент</string>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>Ева слушает ваш вопрос с микрофона. Запись не покидает этот Mac: распознавание идёт на устройстве.</string>
+	<key>NSAppleEventsUsageDescription</key>
+	<string>Ева управляет Music.app по вашей команде: включает музыку, меняет трек и громкость.</string>
 	<key>NSSpeechRecognitionUsageDescription</key>
 	<string>Ева распознаёт русскую речь прямо на этом Mac (Apple Speech, on-device) и отправляет текст только на локальный сервер Евы.</string>
 	<key>NSPrincipalClass</key>

@@ -1556,7 +1556,7 @@
   {
     "id": "0240",
     "title": "Приложение исполняет действия",
-    "status": "in_progress",
+    "status": "done",
     "file": "0240-app-actions.md",
     "assignee": "agent:app-actions"
   }

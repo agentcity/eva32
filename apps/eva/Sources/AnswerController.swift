@@ -13,6 +13,10 @@ final class AnswerController {
     private let voice = VoicePlayer()
     private var filter = ThinkFilter()
     private var splitter = PhraseSplitter()
+    /// Действия сервера на устройстве (ADR 0024): музыка, запись сказки,
+    /// громкость. Живёт здесь, потому что события `action` приходят в том же
+    /// SSE-потоке, а «Стоп, Ева» должен гасить и их.
+    private let actions = ActionExecutor()
     private var runID = 0
     private var speak = false
     /// Ответ уже озвучен записью на сервере (0223): в `/api/tts` не отправляем
@@ -84,6 +88,9 @@ final class AnswerController {
     var didFail: Bool { hadError }
 
     init() {
+        actions.onStatus = { [weak self] message, isError in
+            self?.onStatus?(message, isError)
+        }
         voice.onIssue = { [weak self] message in
             guard let self else { return }
             self.voiceUnavailable()
@@ -141,6 +148,9 @@ final class AnswerController {
         runID += 1
         let run = runID
         chat.cancel()
+        // `id` действий уникальны в пределах ответа (ADR 0024): новый ответ
+        // начинает окно идемпотентности заново.
+        actions.beginAnswer()
         // Очередь и таймеры прошлого ответа гасим до `voice.stop()`: его
         // `onProgress(0, 0)` не должен показать картинку на прощание.
         resetImagePacing(mode: enabled ? .speech : .timer)
@@ -249,6 +259,15 @@ final class AnswerController {
                 // Сервер пометил источник в `done`: ответ собрал плагин,
                 // даже если картинок в нём нет (0230).
                 self.enableTaleMode("источник plugin")
+            case .action(let command):
+                // Сервер решил, устройство исполняет (ADR 0024). Действие не
+                // привязано к `runID`: музыка должна играть и после конца
+                // ответа, а «Стоп» гасит её через `actions.stop()`.
+                log("sse action: \(command.kind) id=\(command.id) "
+                    + "value=\(command.value.prefix(80)) "
+                    + "url=\(command.url ?? "—") rate=\(command.rate)")
+                let server = self.baseURL
+                self.actions.enqueue(command, base: server)
             case .stats(let line):
                 self.stats = line
                 log("sse done: \(line)")
@@ -297,6 +316,9 @@ final class AnswerController {
         onImagesCleared?()
         tale = false
         voice.stop()
+        // «Стоп, Ева» останавливает не только голос Евы, но и то, что
+        // приложение играет по решению сервера: Music.app и запись сказки.
+        actions.stop()
         onStatus?("остановлено", false)
     }
 
