@@ -4669,6 +4669,308 @@ static int trit_batch_neon(float *y, const uint8_t *w, const float *scales,
     return 0;
 }
 
+// --- GDELTA на NEON (задача 0245) -----------------------------------------
+//
+// Состояние [Hv, Dk, Dv] — f32, векторная ось — Dv. Два прохода по состоянию
+// вместо трёх у прежнего скалярного цикла:
+//
+//   1) u = k̂ᵀS: четыре f32-ленты (16 значений Dv) накапливают произведение,
+//      а каждые GD_BLOCK_NEON (8) строк dk частичная f32-сумма сбрасывается
+//      в f64. Ошибка свёртки при Dk=128 — ~B·εf32 от Σ|слагаемых| (≈1e-7
+//      отн.), а не sqrt(Dk)·εf32 одной f32-цепи; поэтому u по точности
+//      неотличим от double-эталона для логитов (цель Δ ≤ 1e-5).
+//   2) S_t = α·S + β·k̂γ считается в f64 (f64x2), как в эталоне, и тут же
+//      округляется в f32; o += S_t·q̂ копится от ЭТОГО f32-значения — ровно
+//      так эталон считает o по уже обновлённому состоянию. Третий проход
+//      (чтение только что записанного состояния) тем самым слит со вторым.
+//
+// Почему обновление в f64, а не в f32: контракт ABI — состояние после
+// каждого токена есть f32-число, полученное из double-выражения
+// (tests/vtm/test_gated_delta_parity.py сверяет state с эталоном при 1e-6).
+// f32-арифметика в обновлении даёт до 1,5 ulp отклонения на элемент, а на
+// пяти шагах теста это уже ~2e-6 — порог был бы нарушен. Свёртки (два из
+// трёх проходов) при этом остаются f32: там ошибка складывается из коротких
+// f32-порций и промотируется в f64.
+//
+// Хвост Dv % 4 и мелкие Dv (< 4) считает double-цикл — он же покрывает
+// формы паритетных тестов (Dv = 4/5), а 4-широкий чанк — Dv = 4.
+
+#define GD_BLOCK_NEON 8
+
+static int gdelta_neon_step(const vtm_gdelta_args *a) {
+    double *scratch = NULL, *qhat, *khat, *u, *gamma, *o;
+    size_t scratch_len;
+    int kh, gidx, h, dk, dv0, dk0, group;
+    double eps, alpha, beta_head, inverse;
+    const int Hk = a->n_k_heads, Dk = a->key_dim;
+    const int Hv = a->n_v_heads, Dv = a->value_dim;
+
+    if (!a || !a->state || !a->q || !a->k || !a->v || !a->beta || !a->g
+        || !a->z || !a->norm_w || !a->y)
+        return -1;
+    if (Hk <= 0 || Dk <= 0 || Hv <= 0 || Dv <= 0) return -1;
+    if (Hv % Hk != 0) return -1;
+    if (!(a->eps >= 0.0)) return -1;
+    group = Hv / Hk;
+    scratch_len = (size_t)2u * ((size_t)Hk * (size_t)Dk)
+                + 3u * (size_t)Dv;
+    scratch = (double *)malloc(scratch_len * sizeof(double));
+    if (!scratch) return -1;
+    qhat = scratch;
+    khat = qhat + (size_t)Hk * (size_t)Dk;
+    u = khat + (size_t)Hk * (size_t)Dk;
+    gamma = u + Dv;
+    o = gamma + Dv;
+
+    eps = (double)a->eps;
+    for (kh = 0; kh < Hk; kh++) {
+        size_t key_base = (size_t)kh * (size_t)Dk;
+
+        vtm_gdelta_l2_row(a->q + key_base, Dk, eps, qhat + key_base);
+        vtm_gdelta_l2_row(a->k + key_base, Dk, eps, khat + key_base);
+        if (a->scale_q) {
+            double qs = 1.0 / sqrt((double)Dk);
+
+            for (dk = 0; dk < Dk; dk++) qhat[key_base + (size_t)dk] *= qs;
+        }
+    }
+    for (kh = 0; kh < Hk; kh++) {
+        const double *qrow = qhat + (size_t)kh * (size_t)Dk;
+        const double *krow = khat + (size_t)kh * (size_t)Dk;
+
+        for (gidx = 0; gidx < group; gidx++) {
+            const float *base;
+            const float *vrow;
+
+            h = a->group_major ? (gidx * Hk + kh) : (kh * group + gidx);
+            alpha = exp((double)a->g[h]);
+            beta_head = vtm_gdelta_sigmoid((double)a->beta[h]);
+            base = a->state + (size_t)h * (size_t)Dk * (size_t)Dv;
+            vrow = a->v + (size_t)h * (size_t)Dv;
+
+            // --- 1) u[dv] = Σ_dk S[dk,dv]·k̂[dk], f32-ленты + сброс в f64 ---
+            for (dv0 = 0; dv0 + 16 <= Dv; dv0 += 16) {
+                const float64x2_t zero = vdupq_n_f64(0.0);
+                float64x2_t t0 = zero, t1 = zero, t2 = zero, t3 = zero;
+                float64x2_t t4 = zero, t5 = zero, t6 = zero, t7 = zero;
+
+                for (dk0 = 0; dk0 < Dk; dk0 += GD_BLOCK_NEON) {
+                    int dk1 = dk0 + GD_BLOCK_NEON;
+                    float32x4_t s0 = vdupq_n_f32(0.0f);
+                    float32x4_t s1 = s0, s2 = s0, s3 = s0;
+
+                    if (dk1 > Dk) dk1 = Dk;
+                    for (dk = dk0; dk < dk1; dk++) {
+                        float32x4_t kv = vdupq_n_f32((float)krow[dk]);
+                        const float *row = base + (size_t)dk * (size_t)Dv
+                                         + (size_t)dv0;
+
+                        s0 = vmlaq_f32(s0, vld1q_f32(row), kv);
+                        s1 = vmlaq_f32(s1, vld1q_f32(row + 4), kv);
+                        s2 = vmlaq_f32(s2, vld1q_f32(row + 8), kv);
+                        s3 = vmlaq_f32(s3, vld1q_f32(row + 12), kv);
+                    }
+                    t0 = vaddq_f64(t0, vcvt_f64_f32(vget_low_f32(s0)));
+                    t1 = vaddq_f64(t1, vcvt_high_f64_f32(s0));
+                    t2 = vaddq_f64(t2, vcvt_f64_f32(vget_low_f32(s1)));
+                    t3 = vaddq_f64(t3, vcvt_high_f64_f32(s1));
+                    t4 = vaddq_f64(t4, vcvt_f64_f32(vget_low_f32(s2)));
+                    t5 = vaddq_f64(t5, vcvt_high_f64_f32(s2));
+                    t6 = vaddq_f64(t6, vcvt_f64_f32(vget_low_f32(s3)));
+                    t7 = vaddq_f64(t7, vcvt_high_f64_f32(s3));
+                }
+                vst1q_f64(u + dv0, t0);
+                vst1q_f64(u + dv0 + 2, t1);
+                vst1q_f64(u + dv0 + 4, t2);
+                vst1q_f64(u + dv0 + 6, t3);
+                vst1q_f64(u + dv0 + 8, t4);
+                vst1q_f64(u + dv0 + 10, t5);
+                vst1q_f64(u + dv0 + 12, t6);
+                vst1q_f64(u + dv0 + 14, t7);
+            }
+            for (; dv0 + 4 <= Dv; dv0 += 4) {
+                const float64x2_t zero = vdupq_n_f64(0.0);
+                float64x2_t t0 = zero, t1 = zero;
+
+                for (dk0 = 0; dk0 < Dk; dk0 += GD_BLOCK_NEON) {
+                    int dk1 = dk0 + GD_BLOCK_NEON;
+                    float32x4_t s0 = vdupq_n_f32(0.0f);
+
+                    if (dk1 > Dk) dk1 = Dk;
+                    for (dk = dk0; dk < dk1; dk++) {
+                        const float *row = base + (size_t)dk * (size_t)Dv
+                                         + (size_t)dv0;
+
+                        s0 = vmlaq_f32(s0, vld1q_f32(row),
+                                       vdupq_n_f32((float)krow[dk]));
+                    }
+                    t0 = vaddq_f64(t0, vcvt_f64_f32(vget_low_f32(s0)));
+                    t1 = vaddq_f64(t1, vcvt_high_f64_f32(s0));
+                }
+                vst1q_f64(u + dv0, t0);
+                vst1q_f64(u + dv0 + 2, t1);
+            }
+            for (; dv0 < Dv; dv0++) {
+                double t = 0.0;
+
+                for (dk = 0; dk < Dk; dk++)
+                    t += (double)base[(size_t)dk * (size_t)Dv + (size_t)dv0]
+                       * krow[dk];
+                u[dv0] = t;
+            }
+            for (dv0 = 0; dv0 < Dv; dv0++)
+                gamma[dv0] = (double)vrow[dv0] - alpha * u[dv0];
+
+            // --- 2) S_t (f64, в f32) и o = S_tᵀq̂ от записанного f32 ---
+            for (dv0 = 0; dv0 + 16 <= Dv; dv0 += 16) {
+                const float64x2_t zero = vdupq_n_f64(0.0);
+                const float64x2_t al = vdupq_n_f64(alpha);
+                float64x2_t g0 = vld1q_f64(gamma + dv0);
+                float64x2_t g1 = vld1q_f64(gamma + dv0 + 2);
+                float64x2_t g2 = vld1q_f64(gamma + dv0 + 4);
+                float64x2_t g3 = vld1q_f64(gamma + dv0 + 6);
+                float64x2_t g4 = vld1q_f64(gamma + dv0 + 8);
+                float64x2_t g5 = vld1q_f64(gamma + dv0 + 10);
+                float64x2_t g6 = vld1q_f64(gamma + dv0 + 12);
+                float64x2_t g7 = vld1q_f64(gamma + dv0 + 14);
+                float64x2_t o0 = zero, o1 = zero, o2 = zero, o3 = zero;
+                float64x2_t o4 = zero, o5 = zero, o6 = zero, o7 = zero;
+
+                for (dk0 = 0; dk0 < Dk; dk0 += GD_BLOCK_NEON) {
+                    int dk1 = dk0 + GD_BLOCK_NEON;
+                    float32x4_t so0 = vdupq_n_f32(0.0f);
+                    float32x4_t so1 = so0, so2 = so0, so3 = so0;
+
+                    if (dk1 > Dk) dk1 = Dk;
+                    for (dk = dk0; dk < dk1; dk++) {
+                        float *row = (float *)base + (size_t)dk * (size_t)Dv
+                                   + (size_t)dv0;
+                        float64x2_t bk = vdupq_n_f64(beta_head * krow[dk]);
+                        float32x4_t qv = vdupq_n_f32((float)qrow[dk]);
+                        float32x4_t r0 = vld1q_f32(row);
+                        float32x4_t r1 = vld1q_f32(row + 4);
+                        float32x4_t r2 = vld1q_f32(row + 8);
+                        float32x4_t r3 = vld1q_f32(row + 12);
+                        float64x2_t n0, n1, n2, n3, n4, n5, n6, n7;
+                        float32x4_t v0, v1, v2, v3;
+
+                        n0 = vfmaq_f64(vmulq_f64(al, vcvt_f64_f32(
+                                           vget_low_f32(r0))), bk, g0);
+                        n1 = vfmaq_f64(vmulq_f64(al, vcvt_high_f64_f32(r0)),
+                                       bk, g1);
+                        n2 = vfmaq_f64(vmulq_f64(al, vcvt_f64_f32(
+                                           vget_low_f32(r1))), bk, g2);
+                        n3 = vfmaq_f64(vmulq_f64(al, vcvt_high_f64_f32(r1)),
+                                       bk, g3);
+                        n4 = vfmaq_f64(vmulq_f64(al, vcvt_f64_f32(
+                                           vget_low_f32(r2))), bk, g4);
+                        n5 = vfmaq_f64(vmulq_f64(al, vcvt_high_f64_f32(r2)),
+                                       bk, g5);
+                        n6 = vfmaq_f64(vmulq_f64(al, vcvt_f64_f32(
+                                           vget_low_f32(r3))), bk, g6);
+                        n7 = vfmaq_f64(vmulq_f64(al, vcvt_high_f64_f32(r3)),
+                                       bk, g7);
+                        v0 = vcombine_f32(vcvt_f32_f64(n0), vcvt_f32_f64(n1));
+                        v1 = vcombine_f32(vcvt_f32_f64(n2), vcvt_f32_f64(n3));
+                        v2 = vcombine_f32(vcvt_f32_f64(n4), vcvt_f32_f64(n5));
+                        v3 = vcombine_f32(vcvt_f32_f64(n6), vcvt_f32_f64(n7));
+                        vst1q_f32(row, v0);
+                        vst1q_f32(row + 4, v1);
+                        vst1q_f32(row + 8, v2);
+                        vst1q_f32(row + 12, v3);
+                        so0 = vmlaq_f32(so0, v0, qv);
+                        so1 = vmlaq_f32(so1, v1, qv);
+                        so2 = vmlaq_f32(so2, v2, qv);
+                        so3 = vmlaq_f32(so3, v3, qv);
+                    }
+                    o0 = vaddq_f64(o0, vcvt_f64_f32(vget_low_f32(so0)));
+                    o1 = vaddq_f64(o1, vcvt_high_f64_f32(so0));
+                    o2 = vaddq_f64(o2, vcvt_f64_f32(vget_low_f32(so1)));
+                    o3 = vaddq_f64(o3, vcvt_high_f64_f32(so1));
+                    o4 = vaddq_f64(o4, vcvt_f64_f32(vget_low_f32(so2)));
+                    o5 = vaddq_f64(o5, vcvt_high_f64_f32(so2));
+                    o6 = vaddq_f64(o6, vcvt_f64_f32(vget_low_f32(so3)));
+                    o7 = vaddq_f64(o7, vcvt_high_f64_f32(so3));
+                }
+                vst1q_f64(o + dv0, o0);
+                vst1q_f64(o + dv0 + 2, o1);
+                vst1q_f64(o + dv0 + 4, o2);
+                vst1q_f64(o + dv0 + 6, o3);
+                vst1q_f64(o + dv0 + 8, o4);
+                vst1q_f64(o + dv0 + 10, o5);
+                vst1q_f64(o + dv0 + 12, o6);
+                vst1q_f64(o + dv0 + 14, o7);
+            }
+            for (; dv0 + 4 <= Dv; dv0 += 4) {
+                const float64x2_t zero = vdupq_n_f64(0.0);
+                const float64x2_t al = vdupq_n_f64(alpha);
+                float64x2_t g0 = vld1q_f64(gamma + dv0);
+                float64x2_t g1 = vld1q_f64(gamma + dv0 + 2);
+                float64x2_t o0 = zero, o1 = zero;
+
+                for (dk0 = 0; dk0 < Dk; dk0 += GD_BLOCK_NEON) {
+                    int dk1 = dk0 + GD_BLOCK_NEON;
+                    float32x4_t so0 = vdupq_n_f32(0.0f);
+
+                    if (dk1 > Dk) dk1 = Dk;
+                    for (dk = dk0; dk < dk1; dk++) {
+                        float *row = (float *)base + (size_t)dk * (size_t)Dv
+                                   + (size_t)dv0;
+                        float64x2_t bk = vdupq_n_f64(beta_head * krow[dk]);
+                        float32x4_t qv = vdupq_n_f32((float)qrow[dk]);
+                        float32x4_t r0 = vld1q_f32(row);
+                        float64x2_t n0, n1;
+                        float32x4_t v0;
+
+                        n0 = vfmaq_f64(vmulq_f64(al, vcvt_f64_f32(
+                                           vget_low_f32(r0))), bk, g0);
+                        n1 = vfmaq_f64(vmulq_f64(al, vcvt_high_f64_f32(r0)),
+                                       bk, g1);
+                        v0 = vcombine_f32(vcvt_f32_f64(n0), vcvt_f32_f64(n1));
+                        vst1q_f32(row, v0);
+                        so0 = vmlaq_f32(so0, v0, qv);
+                    }
+                    o0 = vaddq_f64(o0, vcvt_f64_f32(vget_low_f32(so0)));
+                    o1 = vaddq_f64(o1, vcvt_high_f64_f32(so0));
+                }
+                vst1q_f64(o + dv0, o0);
+                vst1q_f64(o + dv0 + 2, o1);
+            }
+            for (; dv0 < Dv; dv0++) {
+                double t = 0.0;
+
+                for (dk = 0; dk < Dk; dk++) {
+                    size_t idx = (size_t)dk * (size_t)Dv + (size_t)dv0;
+                    float sv = (float)(alpha * (double)base[idx]
+                                       + beta_head * krow[dk]
+                                         * gamma[dv0]);
+
+                    ((float *)base)[idx] = sv;
+                    t += (double)sv * qrow[dk];
+                }
+                o[dv0] = t;
+            }
+            {
+                double mean_square = 0.0, denominator;
+
+                for (dv0 = 0; dv0 < Dv; dv0++)
+                    mean_square += o[dv0] * o[dv0];
+                mean_square /= (double)Dv;
+                denominator = mean_square + eps;
+                inverse = (denominator <= 0.0)
+                        ? 0.0 : 1.0 / sqrt(denominator);
+            }
+            for (dv0 = 0; dv0 < Dv; dv0++)
+                a->y[(size_t)h * (size_t)Dv + dv0] = (float)(
+                    o[dv0] * inverse * (double)a->norm_w[dv0]
+                    * vtm_gdelta_silu((double)a->z[(size_t)h * (size_t)Dv
+                                                   + dv0]));
+        }
+    }
+    free(scratch);
+    return 0;
+}
+
 #endif // VTM_SIMD_NEON
 
 // --- выбор ядер и публичный контракт ---------------------------------------
@@ -4693,6 +4995,9 @@ typedef struct {
     int (*tmv_f32_batch)(float *, const float *, const float *, int, int,
                          int, int);
     int (*mm_f32_batch)(float *, const float *, const float *, int, int, int);
+    // GDELTA (задача 0245). NULL — vtm_gdelta_step() берёт переносимый f32-путь
+    // backend_scalar.c (vtm_gdelta_step_f32), он же откат на x86.
+    int (*gdelta)(const vtm_gdelta_args *);
 } simd_kernels;
 
 static const simd_kernels g_simd = {
@@ -4705,7 +5010,8 @@ static const simd_kernels g_simd = {
     trit_batch_neon,
     gemv_f32_neon,
     dense_batch_neon,
-    dense_batch_neon_mm
+    dense_batch_neon_mm,
+    gdelta_neon_step
 #elif VTM_SIMD_X86
     vtm_avx2_tmv_blocks,
     vtm_avx2_rmsnorm,
@@ -4715,9 +5021,10 @@ static const simd_kernels g_simd = {
     vtm_avx2_mm_batch,
     vtm_avx2_gemv_f32,
     vtm_avx2_tmv_f32_batch,
-    vtm_avx2_mm_f32_batch
+    vtm_avx2_mm_f32_batch,
+    NULL
 #else
-    NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL
+    NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL
 #endif
 };
 
@@ -4884,6 +5191,42 @@ int vtm_simd_mm_f32_batch(float *y, const float *a, const float *b,
     if (vtm_simd_available() && g_simd.mm_f32_batch)
         return g_simd.mm_f32_batch(y, a, b, m, k, n_tokens);
     return vtm_scalar_dense_batch(y, a, b, m, k, n_tokens, 0);
+}
+
+// --- GDELTA: диспетчер (задача 0245) ---------------------------------------
+//
+// Порядок выбора: NEON-ядро (если собрано и CPU его умеет), иначе переносимый
+// f32-путь, иначе — только если пользователь явно попросил эталон
+// (VTM_GDELTA_DOUBLE=1) — double. VTM_GDELTA_PORTABLE=1 заставляет переносимый
+// путь: A/B-замер ядер без пересборки.
+//
+// Умолчание — быстрый путь. Он не «почти то же»: свёртки u/o считаются в f32
+// порциями по 8 строк dk (ошибка ~1e-7 отн.), обновление состояния — в f64 с
+// округлением в f32 на каждом шаге, ровно как в double-эталоне. Паритет с
+// vtm_ref держат tests/vtm/test_gated_delta_parity.py (1e-6) и
+// tests/vtm/test_hybrid_parity.py (1e-4), плюс самопроверка bench_backend
+// --check на форме Qwen3.5-4B.
+static int gdelta_mode(void) {
+    static int mode = -1;   // 0 — быстрый, 1 — double, 2 — переносимый f32
+
+    if (mode < 0) {
+        const char *d = getenv("VTM_GDELTA_DOUBLE");
+        const char *p = getenv("VTM_GDELTA_PORTABLE");
+
+        if (d && *d && *d != '0') mode = 1;
+        else if (p && *p && *p != '0') mode = 2;
+        else mode = 0;
+    }
+    return mode;
+}
+
+int vtm_gdelta_step(const vtm_gdelta_args *a) {
+    if (gdelta_mode() == 1) return vtm_scalar_gdelta_step(a);
+    if (gdelta_mode() == 2) return vtm_gdelta_step_f32(a);
+    if (vtm_simd_available() && g_simd.gdelta) {
+        if (g_simd.gdelta(a) == 0) return 0;
+    }
+    return vtm_gdelta_step_f32(a);
 }
 
 #if VTM_SIMD_NEON

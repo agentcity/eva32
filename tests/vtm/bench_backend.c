@@ -1862,6 +1862,204 @@ done:
     free(y);
 }
 
+// --- GDELTA (задача 0245): ядро против double-эталона ----------------------
+//
+// Одна инструкция GDELTA — все value-головы слоя. На форме Qwen3.5-4B
+// (Hk=16, Hv=32, Dk=Dv=128) это 3·Hv·Dk·Dv ≈ 1,6 млн MAC и 2 МиБ состояния,
+// то есть единственная рекуррентная операция, которая вообще заметна в декоде.
+// Быстрый путь (f32-свёртки u/o, f64-обновление S) обязан совпадать с
+// double-эталоном: порог задачи — 1e-5 на элемент y и состояния.
+//
+// Проверяются мелкие формы паритетных тестов (Dv = 4/5 — хвост векторного
+// чанка), обе раскладки голов и настоящая форма 4B. `--check` гоняет это
+// вместе с остальными ядрами (`make test`), `--gdelta` — время по путям.
+static void gdelta_fill(float *p, size_t n, float scale, uint32_t seed) {
+    uint32_t s = seed;
+    size_t i;
+
+    for (i = 0; i < n; i++) p[i] = scale * rng_float(&s);
+}
+
+typedef struct {
+    int          Hk, Dk, Hv, Dv;
+    float        *state0;   // исходное состояние (копия на каждый прогон)
+    float        *q, *k, *v, *beta, *g, *z, *norm_w;
+    float        *y;
+    vtm_gdelta_args args;
+    size_t       state_elems;
+} gdelta_case;
+
+static int gdelta_case_make(gdelta_case *c, int Hk, int Dk, int Hv, int Dv,
+                            int group_major, int scale_q) {
+    uint32_t seed = 245;
+    size_t n_state = (size_t)Hv * (size_t)Dk * (size_t)Dv;
+    int i;
+
+    memset(c, 0, sizeof *c);
+    c->Hk = Hk; c->Dk = Dk; c->Hv = Hv; c->Dv = Dv;
+    c->state_elems = n_state;
+    c->state0 = (float *)malloc(n_state * sizeof(float));
+    c->q = (float *)malloc((size_t)Hk * (size_t)Dk * sizeof(float));
+    c->k = (float *)malloc((size_t)Hk * (size_t)Dk * sizeof(float));
+    c->v = (float *)malloc((size_t)Hv * (size_t)Dv * sizeof(float));
+    c->z = (float *)malloc((size_t)Hv * (size_t)Dv * sizeof(float));
+    c->beta = (float *)malloc((size_t)Hv * sizeof(float));
+    c->g = (float *)malloc((size_t)Hv * sizeof(float));
+    c->norm_w = (float *)malloc((size_t)Dv * sizeof(float));
+    c->y = (float *)malloc((size_t)Hv * (size_t)Dv * sizeof(float));
+    if (!c->state0 || !c->q || !c->k || !c->v || !c->z || !c->beta || !c->g
+        || !c->norm_w || !c->y)
+        return -1;
+    gdelta_fill(c->state0, n_state, 0.2f, seed++);
+    gdelta_fill(c->q, (size_t)Hk * (size_t)Dk, 1.0f, seed++);
+    gdelta_fill(c->k, (size_t)Hk * (size_t)Dk, 1.0f, seed++);
+    gdelta_fill(c->v, (size_t)Hv * (size_t)Dv, 1.0f, seed++);
+    gdelta_fill(c->z, (size_t)Hv * (size_t)Dv, 1.0f, seed++);
+    gdelta_fill(c->beta, (size_t)Hv, 1.0f, seed++);
+    gdelta_fill(c->norm_w, (size_t)Dv, 1.0f, seed++);
+    // g — лог затухания: α = exp(g) ∈ (0,1], как у Qwen3.5 (g ≤ 0).
+    gdelta_fill(c->g, (size_t)Hv, 0.5f, seed++);
+    for (i = 0; i < Hv; i++) c->g[i] = -fabsf(c->g[i]);
+    c->args.q = c->q;
+    c->args.k = c->k;
+    c->args.v = c->v;
+    c->args.beta = c->beta;
+    c->args.g = c->g;
+    c->args.z = c->z;
+    c->args.norm_w = c->norm_w;
+    c->args.y = c->y;
+    c->args.n_k_heads = Hk;
+    c->args.key_dim = Dk;
+    c->args.n_v_heads = Hv;
+    c->args.value_dim = Dv;
+    c->args.eps = 1e-6;
+    c->args.group_major = group_major;
+    c->args.scale_q = scale_q;
+    return 0;
+}
+
+static void gdelta_case_free(gdelta_case *c) {
+    free(c->state0); free(c->q); free(c->k); free(c->v); free(c->z);
+    free(c->beta); free(c->g); free(c->norm_w); free(c->y);
+    memset(c, 0, sizeof *c);
+}
+
+// Прогнать одно ядро на копии начального состояния: y — в c->y, состояние —
+// в state_out (если он не NULL).
+static int gdelta_run(const gdelta_case *c, float *state,
+                      int (*kernel)(const vtm_gdelta_args *)) {
+    vtm_gdelta_args a = c->args;
+
+    a.state = state;
+    return kernel(&a);
+}
+
+static void check_gdelta_shape(int Hk, int Dk, int Hv, int Dv, int gm, int sq,
+                               int which) {
+    gdelta_case c;
+    float *ref_state = NULL, *got_state = NULL, *ref_y = NULL;
+    char label[128];
+    double dy = 0.0, ds = 0.0, ref = 0.0;
+    size_t i, n_state = (size_t)Hv * (size_t)Dk * (size_t)Dv;
+
+    if (gdelta_case_make(&c, Hk, Dk, Hv, Dv, gm, sq) != 0) {
+        printf("  GDELTA %dx%dx%d: нет памяти\n", Hv, Dk, Dv);
+        failures++;
+        return;
+    }
+    ref_state = (float *)malloc(n_state * sizeof(float));
+    got_state = (float *)malloc(n_state * sizeof(float));
+    ref_y = (float *)malloc((size_t)Hv * (size_t)Dv * sizeof(float));
+    if (!ref_state || !got_state || !ref_y) {
+        failures++;
+        goto done;
+    }
+    memcpy(ref_state, c.state0, n_state * sizeof(float));
+    memcpy(got_state, c.state0, n_state * sizeof(float));
+    if (gdelta_run(&c, ref_state, vtm_scalar_gdelta_step) != 0) {
+        printf("  GDELTA: double-эталон вернул ошибку\n");
+        failures++;
+        goto done;
+    }
+    memcpy(ref_y, c.y, (size_t)Hv * (size_t)Dv * sizeof(float));
+    if (gdelta_run(&c, got_state, which ? vtm_gdelta_step_f32
+                                        : vtm_gdelta_step) != 0) {
+        printf("  GDELTA %s: ядро вернуло ошибку\n", which ? "f32" : "simd");
+        failures++;
+        goto done;
+    }
+    for (i = 0; i < (size_t)Hv * (size_t)Dv; i++) {
+        double want = (double)ref_y[i], got = (double)c.y[i];
+        if (fabs(want) > ref) ref = fabs(want);
+        if (fabs(got - want) > dy) dy = fabs(got - want);
+    }
+    for (i = 0; i < n_state; i++) {
+        double want = (double)ref_state[i], got = (double)got_state[i];
+        if (fabs(got - want) > ds) ds = fabs(got - want);
+    }
+    snprintf(label, sizeof label, "GDELTA %dx%dx%d%s%s y — %s",
+             Hv, Dk, Dv, gm ? " gm" : "", sq ? " sq" : "",
+             which ? "f32" : "simd");
+    report(label, dy, ref, 1e-5);
+    snprintf(label, sizeof label, "GDELTA %dx%dx%d%s%s state — %s",
+             Hv, Dk, Dv, gm ? " gm" : "", sq ? " sq" : "",
+             which ? "f32" : "simd");
+    report(label, ds, ref, 1e-5);
+done:
+    free(ref_state); free(got_state); free(ref_y);
+    gdelta_case_free(&c);
+}
+
+// Время одного вызова GDELTA по путям (double / переносимый f32 / диспетчер).
+// Декод 4B — 24 линейных слоя, поэтому «мс/токен» = 24 × мс/вызов.
+static int run_gdelta_bench(int Hk, int Dk, int Hv, int Dv, int iters) {
+    gdelta_case c;
+    float *state;
+    size_t n_state = (size_t)Hv * (size_t)Dk * (size_t)Dv;
+    double ref_min = 1e300, f32_min = 1e300, simd_min = 1e300;
+    double macs = 3.0 * (double)Hv * (double)Dk * (double)Dv;
+    int it, rc = 0;
+
+    if (gdelta_case_make(&c, Hk, Dk, Hv, Dv, 0, 0) != 0) return 1;
+    state = (float *)malloc(n_state * sizeof(float));
+    if (!state) { gdelta_case_free(&c); return 1; }
+    printf("GDELTA: Hk=%d Hv=%d Dk=%d Dv=%d — %.2f млн MAC на вызов, "
+           "состояние %.2f МиБ\n", Hk, Hv, Dk, Dv, macs / 1e6,
+           (double)(n_state * sizeof(float)) / (1024.0 * 1024.0));
+    for (it = 0; it < iters; it++) {
+        double t0, ms;
+
+        memcpy(state, c.state0, n_state * sizeof(float));
+        t0 = now_ms();
+        rc |= gdelta_run(&c, state, vtm_scalar_gdelta_step);
+        ms = now_ms() - t0;
+        if (ms < ref_min) ref_min = ms;
+
+        memcpy(state, c.state0, n_state * sizeof(float));
+        t0 = now_ms();
+        rc |= gdelta_run(&c, state, vtm_gdelta_step_f32);
+        ms = now_ms() - t0;
+        if (ms < f32_min) f32_min = ms;
+
+        memcpy(state, c.state0, n_state * sizeof(float));
+        t0 = now_ms();
+        rc |= gdelta_run(&c, state, vtm_gdelta_step);
+        ms = now_ms() - t0;
+        if (ms < simd_min) simd_min = ms;
+    }
+    printf("  double-эталон: %8.3f мс/вызов %7.2f GMAC/s | 24 слоя %7.2f мс\n",
+           ref_min, macs / (ref_min * 1e6), ref_min * 24.0);
+    printf("  переносимый f32: %6.3f мс/вызов %7.2f GMAC/s | 24 слоя %7.2f мс "
+           "(%.2fx)\n", f32_min, macs / (f32_min * 1e6), f32_min * 24.0,
+           ref_min / f32_min);
+    printf("  диспетчер (%s): %6.3f мс/вызов %7.2f GMAC/s | 24 слоя %7.2f мс "
+           "(%.2fx)\n", vtm_simd_isa(), simd_min, macs / (simd_min * 1e6),
+           simd_min * 24.0, ref_min / simd_min);
+    free(state);
+    gdelta_case_free(&c);
+    return rc != 0 ? 1 : 0;
+}
+
 static int run_checks(const vtm_backend *cand) {
     static const int shapes[][2] = {
         {1, 1}, {1, 20}, {7, 37}, {5, 53}, {17, 128}, {33, 41}, {64, 160},
@@ -2037,6 +2235,19 @@ static int run_checks(const vtm_backend *cand) {
             check_q4k_batch_case(qkbshapes[qi][0], qkbshapes[qi][1],
                                  qkbshapes[qi][2], 1);
         }
+    }
+
+    // GDELTA (0245): быстрое ядро против double-эталона. Мелкие формы —
+    // хвост Dv и раскладки паритетных тестов, 32x128x128 — форма 4B.
+    {
+        check_gdelta_shape(2, 3, 4, 5, 0, 0, 0);
+        check_gdelta_shape(2, 3, 4, 5, 1, 1, 0);
+        check_gdelta_shape(16, 4, 32, 4, 0, 0, 0);
+        check_gdelta_shape(16, 4, 32, 4, 1, 1, 0);
+        check_gdelta_shape(4, 8, 8, 8, 0, 0, 0);
+        check_gdelta_shape(32, 128, 32, 128, 0, 0, 0);
+        check_gdelta_shape(32, 128, 32, 128, 1, 1, 0);
+        check_gdelta_shape(32, 128, 32, 128, 1, 1, 1);  // переносимый f32
     }
 
     // GPU-батч prefill (0199): длины chunk'а, не равные варианту ядра
@@ -5453,6 +5664,7 @@ static void usage(const char *prog) {
            "          [--i8-gemv [--rows N] [--cols N] [--iters N]\n"
            "           [--f32-table]]\n"
            "          [--qk-proj PATH [--iters N]]\n"
+           "          [--gdelta [--gdelta-shape Hk,Dk,Hv,Dv] [--iters N]]\n"
            "          [--api-tokens PATH [--backend simd|hybrid]]\n"
            "          [--api-cache PATH [--backend simd|hybrid|metal]\n"
            "           [--prefill-lens 40,80,154,214,250,500]]\n"
@@ -5488,6 +5700,7 @@ int main(int argc, char **argv) {
     int decode_new = 8, decode_limit = 0, planes = 3;
     int emb_check_path_set = 0, i8_gemv = 0, i8_f32_table = 0;
     const char *qk_proj_path = NULL;
+    int gdelta = 0, gd_Hk = 16, gd_Dk = 128, gd_Hv = 32, gd_Dv = 128;
     const char *emb_check_path = NULL;
     const char *metal_bench_path = NULL;
     int metal_new = 16;
@@ -5586,6 +5799,14 @@ int main(int argc, char **argv) {
             i8_f32_table = 1;
         } else if (strcmp(argv[i], "--decode-bench") == 0 && i + 1 < argc) {
             decode_bench_path = argv[++i];
+        } else if (strcmp(argv[i], "--gdelta") == 0) {
+            gdelta = 1;
+        } else if (strcmp(argv[i], "--gdelta-shape") == 0 && i + 1 < argc) {
+            if (sscanf(argv[++i], "%d,%d,%d,%d", &gd_Hk, &gd_Dk, &gd_Hv,
+                       &gd_Dv) != 4) {
+                fprintf(stderr, "--gdelta-shape: нужно Hk,Dk,Hv,Dv\n");
+                return 2;
+            }
         } else if (strcmp(argv[i], "--qk-proj") == 0 && i + 1 < argc) {
             qk_proj_path = argv[++i];
         } else if (strcmp(argv[i], "--decode-reps") == 0 && i + 1 < argc) {
@@ -5657,6 +5878,14 @@ int main(int argc, char **argv) {
                              decode_limit);
     if (i8_gemv)
         return run_i8_gemv_bench(rows, cols, iters, i8_f32_table);
+    if (gdelta) {
+        if (gd_Hk <= 0 || gd_Dk <= 0 || gd_Hv <= 0 || gd_Dv <= 0
+            || gd_Hv % gd_Hk != 0) {
+            fprintf(stderr, "--gdelta-shape: нужны Hk,Dk,Hv,Dv > 0 и Hv %% Hk == 0\n");
+            return 2;
+        }
+        return run_gdelta_bench(gd_Hk, gd_Dk, gd_Hv, gd_Dv, iters);
+    }
     if (qk_proj_path)
         return run_qk_proj(*qk_proj_path ? qk_proj_path : NULL, iters);
     if (metal_bench_path)

@@ -706,6 +706,69 @@ int vtm_simd_mm_trit(float *y, const uint8_t *w, const float *scales,
 int vtm_simd_mm_f32(float *y, const float *a, const float *b,
                     int m, int k, int n);
 
+// --- GDELTA: шаг gated delta rule (задачи 0176, 0243, 0245) ----------------
+//
+// Одна инструкция `GDELTA` декода Qwen3.5: состояние `[Hv, Dk, Dv]` (f32,
+// флаг STATE) обновляется на месте, `y [Hv, Dv]` — выход с RMS-гейтом.
+// Формулы — docs/qwen35.md; порядок действий повторяет tools/vtm_ref.py:
+//
+//   u[dv]      = Σ_dk S[dk,dv]·k̂[dk]              (u = k̂ᵀS)
+//   γ[dv]      = v[dv] − α·u[dv]
+//   S_t[dk,dv] = α·S[dk,dv] + β·k̂[dk]·γ[dv]       (f32 на каждом шаге!)
+//   o[dv]      = Σ_dk S_t[dk,dv]·q̂[dk]            (уже по S_t, o = S_tᵀq̂)
+//   y[dv]      = o[dv]/√(mean_dv(o²)+eps)·norm_w[dv]·silu(z[dv])
+//
+// α = exp(g[h]), β = sigmoid(beta[h]), k̂/q̂ — L2-нормировка строк q/k по Dk
+// с тем же eps (нулевая строка остаётся нулевой). `group_major` задаёт
+// раскладку value-голов: h = gidx·Hk + kh (GGUF Qwen3.5, 0243) или
+// h = kh·group + gidx (HF/0176); `scale_q` — q̂·Dk^(−1/2) (ядро HF).
+//
+// Ядра:
+//   vtm_scalar_gdelta_step — эталон: всё в double, в f32 пишутся только y и
+//     состояние (на каждом шаге). Ровно прежний op_gdelta из interp.c;
+//     с ним сверяется паритет (tests/vtm/test_gated_delta_parity.py, 1e-6).
+//   vtm_gdelta_step_f32 — переносимый быстрый путь: свёртки u и o копятся в
+//     f32 (4 ленты по Dv, сброс в double каждые 8 строк dk), обновление
+//     состояния — в double, поэтому f32-состояние совпадает с эталоном с
+//     точностью до порядка сложений в свёртках (~1e-7 отн.).
+//   vtm_gdelta_step — диспетчер: NEON-ядро (backend_neon.c, f32x4 для u/o и
+//     f64x2 для обновления), иначе vtm_gdelta_step_f32. VTM_GDELTA_DOUBLE=1
+//     принудительно возвращает эталон, VTM_GDELTA_PORTABLE=1 — переносимый
+//     путь (A/B-замер без пересборки).
+//
+// Состояние, q, k, v, z, norm_w — f32 без выравнивания; beta/g — логиты
+// (по Hv). Все размеры > 0, Hv делится на Hk. 0 — успех, -1 — неверные
+// аргументы (NULL, размеры, eps < 0).
+typedef struct vtm_gdelta_args {
+    float       *state;     // [Hv, Dk, Dv], вход-выход
+    const float *q;         // [Hk, Dk]
+    const float *k;         // [Hk, Dk]
+    const float *v;         // [Hv, Dv]
+    const float *beta;      // [Hv], логит β
+    const float *g;         // [Hv], лог затухания: α = exp(g)
+    const float *z;         // [Hv, Dv], гейт перед silu
+    const float *norm_w;    // [Dv]
+    float       *y;         // [Hv, Dv]
+    int          n_k_heads; // Hk
+    int          key_dim;   // Dk
+    int          n_v_heads; // Hv
+    int          value_dim; // Dv
+    double       eps;       // эпсилон L2-нормировки и выходного RMSNorm
+    int          group_major;
+    int          scale_q;
+} vtm_gdelta_args;
+
+int vtm_scalar_gdelta_step(const vtm_gdelta_args *a);
+int vtm_gdelta_step_f32(const vtm_gdelta_args *a);
+int vtm_gdelta_step(const vtm_gdelta_args *a);
+
+// Общие helpers ядер GDELTA (double, ровно как в эталоне): стабильная
+// сигмоида β, silu выходного гейта и L2-нормировка строки q/k. Живут в
+// backend_scalar.c, второе ядро — backend_neon.c.
+double vtm_gdelta_sigmoid(double value);
+double vtm_gdelta_silu(double value);
+void vtm_gdelta_l2_row(const float *row, int dim, double eps, double *out);
+
 // --- многопоточность: пул pthread (задача 0077) ----------------------------
 //
 // Ядра TMV/MM/RMSN делят работу по строкам выхода. Пул живёт в

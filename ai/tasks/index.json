@@ -1584,7 +1584,7 @@
   {
     "id": "0245",
     "title": "GDELTA: векторизация и Metal",
-    "status": "in_progress",
+    "status": "done",
     "file": "0245-gdelta-speed.md",
     "assignee": "agent:gdelta-speed"
   }

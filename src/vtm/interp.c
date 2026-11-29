@@ -3202,45 +3202,21 @@ static vtm_status op_attn(vtm_t *m, uint32_t ins, const vtm_instr *in) {
 
 // --- CONV4/GDELTA (задача 0176) --------------------------------------------
 //
-// Эталон — `tools/vtm_ref.py` (op CONV4/GDELTA). C повторяет его порядок
-// действий и округлений: считает в double, а в f32 пишет только выход и
-// состояние. Состояние округляется на КАЖДОМ шаге — иначе длинный прогон
-// разойдётся с эталоном (в Qwen3.5 состояние и так `float32`).
+// Эталон — `tools/vtm_ref.py` (op CONV4/GDELTA). CONV4 считается здесь:
+// double, в f32 пишется только выход и состояние, состояние округляется на
+// КАЖДОМ шаге — иначе длинный прогон разойдётся с эталоном (в Qwen3.5
+// состояние и так `float32`). GDELTA с задачи 0245 считает бэкенд
+// (vtm_gdelta_step: NEON/f32 с double-эталоном) — по тем же формулам и с тем
+// же округлением состояния в f32 на каждом шаге.
 //
 // Гейт `silu`, стабильная сигмоида и `exp` для лога затухания — ровно те же
 // формулы, что `_silu`/`_sigmoid`/`_exp_decay` в эталоне: на переполнении
 // `exp` даёт `inf`, а не исключение (C ведёт себя так же).
 
-static double gd_sigmoid(double value) {
-    if (value >= 0.0) return 1.0 / (1.0 + exp(-value));
-    {
-        double scaled = exp(value);
-        return scaled / (1.0 + scaled);
-    }
-}
-
-static double gd_silu(double value) {
-    if (value < -700.0) return 0.0;
-    return value / (1.0 + exp(-value));
-}
-
-// Построчная L2-нормировка `x / sqrt(x·x + eps)` в double-буфер. Нулевая
-// строка остаётся нулевой (как `_l2_normalize_rows`): при eps = 0 деление на
-// ноль дало бы NaN, которого во входе нет.
-static void gd_l2_row(const float *row, int dim, double eps, double *out) {
-    double square = 0.0, denominator, norm;
-    int i;
-
-    for (i = 0; i < dim; i++)
-        square += (double)row[i] * (double)row[i];
-    denominator = square + eps;
-    if (denominator <= 0.0) {
-        for (i = 0; i < dim; i++) out[i] = 0.0;
-        return;
-    }
-    norm = sqrt(denominator);
-    for (i = 0; i < dim; i++) out[i] = (double)row[i] / norm;
-}
+// GDELTA считает бэкенд (src/vtm/backend_scalar.c — double-эталон и
+// переносимый f32, src/vtm/backend_neon.c — NEON; задача 0245). Формулы,
+// L2-нормировка q/k и выходной RMS-гейт переехали туда без изменения
+// арифметики: здесь остались только проверки формы/флагов.
 
 // Состояние — тензор с флагом STATE: буфер в арене, который обнуляет
 // vtm_reset(). Без флага писать в него нельзя (тензор мог остаться в mmap).
@@ -3336,11 +3312,7 @@ static vtm_status op_gdelta(vtm_t *m, uint32_t ins, const vtm_instr *in) {
     vtm_status st;
     uint32_t bank = in->c;
     const vtm_tensor *state, *v, *beta_t, *g_t, *z_t, *norm_t, *q, *k, *out;
-    int n_k_heads, key_dim, n_v_heads, value_dim, group, kh, h, gidx, dk, dv;
-    double eps, alpha, beta_head, inverse;
-    int group_major, scale_q;
-    size_t state_base, scratch_len;
-    double *scratch = NULL, *qhat, *khat, *u, *gamma;
+    int n_k_heads, key_dim, n_v_heads, value_dim;
 
     if (in->c == VTM_NO_TENSOR
         || (uint64_t)bank + VTM_GDELTA_BANK_SIZE > (uint64_t)m->n_tensors)
@@ -3442,99 +3414,37 @@ static vtm_status op_gdelta(vtm_t *m, uint32_t ins, const vtm_instr *in) {
         return fail(m, ins, VTM_E_SHAPE,
                     "GDELTA: dst совпадает с входом операции");
 
-    scratch_len = (size_t)2u * ((size_t)key_dim + (size_t)value_dim);
-    if (scratch_len > SIZE_MAX / sizeof(double))
-        return fail(m, ins, VTM_E_NOMEM, "GDELTA: размер аккумулятора");
-    scratch = (double *)malloc(scratch_len * sizeof(double));
-    if (!scratch)
-        return fail(m, ins, VTM_E_NOMEM,
-                    "GDELTA: нет памяти под аккумулятор (%.1f КиБ)",
-                    (double)(scratch_len * sizeof(double)) / 1024.0);
-    qhat = scratch;
-    khat = qhat + key_dim;
-    u = khat + key_dim;
-    gamma = u + value_dim;
+    // Счёт — в бэкенде (задача 0245). Проверки выше остаются здесь, чтобы
+    // тексты ошибок и порядок разбора флагов не менялись; ядро получает уже
+    // проверенные указатели и размеры.
+    {
+        vtm_gdelta_args args;
 
-    eps = (double)in->imm / 1e6;
-    group = n_v_heads / n_k_heads;
-    // Раскладка value-голов: HF (0176) — head-major, h = kh·group + g;
-    // GGUF Qwen3.5 (0243) — group-major, h = g·Hk + kh (флаг 0x01).
-    group_major = (in->flags & VTM_GDELTA_FLAG_GROUP_MAJOR) != 0;
-    scale_q = (in->flags & VTM_GDELTA_FLAG_SCALE_Q) != 0;
-    for (kh = 0; kh < n_k_heads; kh++) {
-        size_t key_base = (size_t)kh * (size_t)key_dim;
-
-        // Нормировка одна на key-голову: все её value-головы видят тот же k̂.
-        gd_l2_row(q->f32 + key_base, key_dim, eps, qhat);
-        if (scale_q) {
-            double qs = 1.0 / sqrt((double)key_dim);
-
-            for (dk = 0; dk < key_dim; dk++) qhat[dk] *= qs;
-        }
-        gd_l2_row(k->f32 + key_base, key_dim, eps, khat);
-        for (gidx = 0; gidx < group; gidx++) {
-            h = group_major ? (gidx * n_k_heads + kh) : (kh * group + gidx);
-            alpha = exp((double)g_t->f32[h]);
-            beta_head = gd_sigmoid((double)beta_t->f32[h]);
-            state_base = (size_t)h * (size_t)key_dim * (size_t)value_dim;
-
-            // u[dv] = Σ_dk S[dk,dv]·k̂[dk]   (u = k̂ᵀS)
-            for (dv = 0; dv < value_dim; dv++) u[dv] = 0.0;
-            for (dk = 0; dk < key_dim; dk++) {
-                double k_value = khat[dk];
-                const float *row;
-
-                if (k_value == 0.0) continue;
-                row = state->f32 + state_base
-                    + (size_t)dk * (size_t)value_dim;
-                for (dv = 0; dv < value_dim; dv++)
-                    u[dv] += (double)row[dv] * k_value;
-            }
-            // γ = v − α·u
-            for (dv = 0; dv < value_dim; dv++)
-                gamma[dv] = (double)v->f32[(size_t)h * (size_t)value_dim + dv]
-                          - alpha * u[dv];
-            // S_t = α·S_{t-1} + β·γ·k̂ᵀ; состояние — f32 сразу, как в эталоне.
-            for (dk = 0; dk < key_dim; dk++) {
-                double k_value = khat[dk];
-                float *row = state->f32 + state_base
-                           + (size_t)dk * (size_t)value_dim;
-
-                for (dv = 0; dv < value_dim; dv++)
-                    row[dv] = (float)(alpha * (double)row[dv]
-                                      + beta_head * gamma[dv] * k_value);
-            }
-            // o = S_t·q̂ — уже по обновлённому состоянию.
-            for (dv = 0; dv < value_dim; dv++) u[dv] = 0.0;
-            for (dk = 0; dk < key_dim; dk++) {
-                double q_value = qhat[dk];
-                const float *row;
-
-                if (q_value == 0.0) continue;
-                row = state->f32 + state_base
-                    + (size_t)dk * (size_t)value_dim;
-                for (dv = 0; dv < value_dim; dv++)
-                    u[dv] += (double)row[dv] * q_value;
-            }
-            // Выходной RMS-гейт: y = o/rms(o)·norm_w·silu(z), rms по Dv.
-            {
-                double mean_square = 0.0, denominator;
-
-                for (dv = 0; dv < value_dim; dv++)
-                    mean_square += u[dv] * u[dv];
-                mean_square /= (double)value_dim;
-                denominator = mean_square + eps;
-                inverse = (denominator <= 0.0)
-                        ? 0.0 : 1.0 / sqrt(denominator);
-            }
-            for (dv = 0; dv < value_dim; dv++)
-                out->f32[(size_t)h * (size_t)value_dim + dv] = (float)(
-                    u[dv] * inverse * (double)norm_t->f32[dv]
-                    * gd_silu((double)z_t->f32[(size_t)h * (size_t)value_dim
-                                               + dv]));
-        }
+        memset(&args, 0, sizeof args);
+        args.state = state->f32;
+        args.q = q->f32;
+        args.k = k->f32;
+        args.v = v->f32;
+        args.beta = beta_t->f32;
+        args.g = g_t->f32;
+        args.z = z_t->f32;
+        args.norm_w = norm_t->f32;
+        args.y = out->f32;
+        args.n_k_heads = n_k_heads;
+        args.key_dim = key_dim;
+        args.n_v_heads = n_v_heads;
+        args.value_dim = value_dim;
+        args.eps = (double)in->imm / 1e6;
+        args.group_major = (in->flags & VTM_GDELTA_FLAG_GROUP_MAJOR) != 0;
+        args.scale_q = (in->flags & VTM_GDELTA_FLAG_SCALE_Q) != 0;
+        if (vtm_gdelta_step(&args) != 0)
+            return fail(m, ins, VTM_E_NOMEM,
+                        "GDELTA: ядро не смогло выделить аккумулятор "
+                        "(%.1f КиБ)",
+                        (double)((size_t)2u * ((size_t)key_dim
+                                               + (size_t)value_dim)
+                                 * sizeof(double)) / 1024.0);
     }
-    free(scratch);
     return VTM_OK;
 }
 

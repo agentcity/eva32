@@ -2870,6 +2870,336 @@ int vtm_i8_gemv(float *y, const int8_t *q, const float *scales,
     return 0;
 }
 
+// --- GDELTA: шаг gated delta rule (задачи 0176, 0243, 0245) ----------------
+//
+// Математика и раскладка состояния — в vtm_backend.h. Здесь два ядра:
+//
+//   * vtm_scalar_gdelta_step — эталон (double, состояние в f32 на каждом
+//     шаге). Это прежний цикл op_gdelta из interp.c, перенесённый в бэкенд
+//     без изменения арифметики: паритет с tools/vtm_ref.py держится на нём.
+//   * vtm_gdelta_step_f32 — переносимый быстрый путь. Свёртки u = k̂ᵀS и
+//     o = S_tᵀq̂ (это два из трёх проходов по состоянию) копятся в f32:
+//     4 независимые ленты по Dv сбрасывают частичную сумму в double каждые
+//     GD_BLOCK (8) строк dk. Ошибка такой свёртки ~B·εf32 от Σ|слагаемых|
+//     (≈1e-7 отн. при Dk=128), а не sqrt(Dk)·εf32 у одной f32-цепи.
+//     Обновление состояния остаётся в double и округляется в f32 на каждом
+//     шаге — это контракт ABI (state после каждого токена — ровно f32, как в
+//     эталоне), на нём стоит длинный прогон. Замер 0245: f32-арифметика в
+//     обновлении (2,26x вместо 1,53x) ломает паритет —
+//     tests/vtm/test_gated_delta_parity.py даёт max|Δy| = 1,19e-6 при пороге
+//     1e-6 (относительная ошибка усиливается сокращением в o).
+//
+// Порядок голов (kh снаружи, value-головы внутри) — тот же, что был в
+// interp.c, поэтому double-эталон побитово повторяет прежнее поведение.
+
+#define GD_BLOCK 8   // строк dk на одну f32-порцию свёртки
+
+double vtm_gdelta_sigmoid(double value) {
+    if (value >= 0.0) return 1.0 / (1.0 + exp(-value));
+    {
+        double scaled = exp(value);
+        return scaled / (1.0 + scaled);
+    }
+}
+
+double vtm_gdelta_silu(double value) {
+    if (value < -700.0) return 0.0;
+    return value / (1.0 + exp(-value));
+}
+
+// Строка x[0..dim) в x/sqrt(x·x + eps), всё в double (как в эталоне).
+// Нулевая строка остаётся нулевой: при eps = 0 деление на ноль дало бы NaN.
+void vtm_gdelta_l2_row(const float *row, int dim, double eps, double *out) {
+    double square = 0.0, denominator, norm;
+    int i;
+
+    for (i = 0; i < dim; i++)
+        square += (double)row[i] * (double)row[i];
+    denominator = square + eps;
+    if (denominator <= 0.0) {
+        for (i = 0; i < dim; i++) out[i] = 0.0;
+        return;
+    }
+    norm = sqrt(denominator);
+    for (i = 0; i < dim; i++) out[i] = (double)row[i] / norm;
+}
+
+// Проверка аргументов, общая для трёх ядер.
+static int gdelta_check(const vtm_gdelta_args *a) {
+    if (!a || !a->state || !a->q || !a->k || !a->v || !a->beta || !a->g
+        || !a->z || !a->norm_w || !a->y)
+        return -1;
+    if (a->n_k_heads <= 0 || a->key_dim <= 0 || a->n_v_heads <= 0
+        || a->value_dim <= 0)
+        return -1;
+    if (a->n_v_heads % a->n_k_heads != 0) return -1;
+    if (!(a->eps >= 0.0)) return -1;   // NaN тоже отказ
+    return 0;
+}
+
+int vtm_scalar_gdelta_step(const vtm_gdelta_args *a) {
+    double *scratch = NULL, *qhat, *khat, *u, *gamma;
+    size_t state_base, scratch_len;
+    int kh, gidx, h, dk, dv, group;
+    double eps, alpha, beta_head, inverse;
+    const int Dk = a->key_dim, Dv = a->value_dim;
+
+    if (gdelta_check(a) != 0) return -1;
+    group = a->n_v_heads / a->n_k_heads;
+
+    scratch_len = (size_t)2u
+                * ((size_t)(a->n_k_heads * Dk) + (size_t)Dv);
+    scratch = (double *)malloc(scratch_len * sizeof(double));
+    if (!scratch) return -1;
+    qhat = scratch;
+    khat = qhat + (size_t)a->n_k_heads * (size_t)Dk;
+    u = khat + (size_t)a->n_k_heads * (size_t)Dk;
+    gamma = u + Dv;
+
+    eps = (double)a->eps;
+    for (kh = 0; kh < a->n_k_heads; kh++) {
+        size_t key_base = (size_t)kh * (size_t)Dk;
+
+        vtm_gdelta_l2_row(a->q + key_base, Dk, eps, qhat + key_base);
+        vtm_gdelta_l2_row(a->k + key_base, Dk, eps, khat + key_base);
+        if (a->scale_q) {
+            double qs = 1.0 / sqrt((double)Dk);
+
+            for (dk = 0; dk < Dk; dk++) qhat[key_base + (size_t)dk] *= qs;
+        }
+    }
+    for (kh = 0; kh < a->n_k_heads; kh++) {
+        const double *qrow = qhat + (size_t)kh * (size_t)Dk;
+        const double *krow = khat + (size_t)kh * (size_t)Dk;
+
+        for (gidx = 0; gidx < group; gidx++) {
+            h = a->group_major ? (gidx * a->n_k_heads + kh)
+                               : (kh * group + gidx);
+            alpha = exp((double)a->g[h]);
+            beta_head = vtm_gdelta_sigmoid((double)a->beta[h]);
+            state_base = (size_t)h * (size_t)Dk * (size_t)Dv;
+
+            // u[dv] = Σ_dk S[dk,dv]·k̂[dk]
+            for (dv = 0; dv < Dv; dv++) u[dv] = 0.0;
+            for (dk = 0; dk < Dk; dk++) {
+                double k_value = krow[dk];
+                const float *row;
+
+                if (k_value == 0.0) continue;
+                row = a->state + state_base + (size_t)dk * (size_t)Dv;
+                for (dv = 0; dv < Dv; dv++)
+                    u[dv] += (double)row[dv] * k_value;
+            }
+            for (dv = 0; dv < Dv; dv++)
+                gamma[dv] = (double)a->v[(size_t)h * (size_t)Dv + dv]
+                          - alpha * u[dv];
+            // S_t = α·S_{t-1} + β·γ·k̂ᵀ; состояние — f32 сразу, как в эталоне.
+            for (dk = 0; dk < Dk; dk++) {
+                double k_value = krow[dk];
+                float *row = a->state + state_base + (size_t)dk * (size_t)Dv;
+
+                for (dv = 0; dv < Dv; dv++)
+                    row[dv] = (float)(alpha * (double)row[dv]
+                                      + beta_head * gamma[dv] * k_value);
+            }
+            // o = S_t·q̂ — уже по обновлённому состоянию.
+            for (dv = 0; dv < Dv; dv++) u[dv] = 0.0;
+            for (dk = 0; dk < Dk; dk++) {
+                double q_value = qrow[dk];
+                const float *row;
+
+                if (q_value == 0.0) continue;
+                row = a->state + state_base + (size_t)dk * (size_t)Dv;
+                for (dv = 0; dv < Dv; dv++)
+                    u[dv] += (double)row[dv] * q_value;
+            }
+            {
+                double mean_square = 0.0, denominator;
+
+                for (dv = 0; dv < Dv; dv++)
+                    mean_square += u[dv] * u[dv];
+                mean_square /= (double)Dv;
+                denominator = mean_square + eps;
+                inverse = (denominator <= 0.0)
+                        ? 0.0 : 1.0 / sqrt(denominator);
+            }
+            for (dv = 0; dv < Dv; dv++)
+                a->y[(size_t)h * (size_t)Dv + dv] = (float)(
+                    u[dv] * inverse * (double)a->norm_w[dv]
+                    * vtm_gdelta_silu((double)a->z[(size_t)h * (size_t)Dv + dv]));
+        }
+    }
+    free(scratch);
+    return 0;
+}
+
+int vtm_gdelta_step_f32(const vtm_gdelta_args *a) {
+    double *scratch = NULL, *qhat, *khat, *u, *gamma, *o;
+    size_t scratch_len;
+    int kh, gidx, h, dk, dv, dv0, dk0, group;
+    double eps, alpha, beta_head, inverse;
+    const int Hk = a->n_k_heads, Dk = a->key_dim;
+    const int Hv = a->n_v_heads, Dv = a->value_dim;
+
+    if (gdelta_check(a) != 0) return -1;
+    group = Hv / Hk;
+    scratch_len = (size_t)2u * ((size_t)Hk * (size_t)Dk)
+                + 3u * (size_t)Dv;
+    scratch = (double *)malloc(scratch_len * sizeof(double));
+    if (!scratch) return -1;
+    qhat = scratch;
+    khat = qhat + (size_t)Hk * (size_t)Dk;
+    u = khat + (size_t)Hk * (size_t)Dk;
+    gamma = u + Dv;
+    o = gamma + Dv;
+
+    eps = (double)a->eps;
+    for (kh = 0; kh < Hk; kh++) {
+        size_t key_base = (size_t)kh * (size_t)Dk;
+
+        vtm_gdelta_l2_row(a->q + key_base, Dk, eps, qhat + key_base);
+        vtm_gdelta_l2_row(a->k + key_base, Dk, eps, khat + key_base);
+        if (a->scale_q) {
+            double qs = 1.0 / sqrt((double)Dk);
+
+            for (dk = 0; dk < Dk; dk++) qhat[key_base + (size_t)dk] *= qs;
+        }
+    }
+    for (kh = 0; kh < Hk; kh++) {
+        const double *qrow = qhat + (size_t)kh * (size_t)Dk;
+        const double *krow = khat + (size_t)kh * (size_t)Dk;
+
+        for (gidx = 0; gidx < group; gidx++) {
+            const float *base;
+            const float *vrow;
+
+            h = a->group_major ? (gidx * Hk + kh) : (kh * group + gidx);
+            alpha = exp((double)a->g[h]);
+            beta_head = vtm_gdelta_sigmoid((double)a->beta[h]);
+            base = a->state
+                 + (size_t)h * (size_t)Dk * (size_t)Dv;
+            vrow = a->v + (size_t)h * (size_t)Dv;
+
+            // u[dv] = Σ_dk S[dk,dv]·k̂[dk], четыре ленты, сброс в double.
+            for (dv = 0; dv < Dv; dv++) u[dv] = 0.0;
+            for (dv0 = 0; dv0 + 4 <= Dv; dv0 += 4) {
+                double t0 = 0.0, t1 = 0.0, t2 = 0.0, t3 = 0.0;
+
+                for (dk0 = 0; dk0 < Dk; dk0 += GD_BLOCK) {
+                    int dk1 = dk0 + GD_BLOCK;
+                    float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+
+                    if (dk1 > Dk) dk1 = Dk;
+                    for (dk = dk0; dk < dk1; dk++) {
+                        const float *row = base + (size_t)dk * (size_t)Dv
+                                         + (size_t)dv0;
+                        float kv = (float)krow[dk];
+
+                        s0 += row[0] * kv;
+                        s1 += row[1] * kv;
+                        s2 += row[2] * kv;
+                        s3 += row[3] * kv;
+                    }
+                    t0 += (double)s0;
+                    t1 += (double)s1;
+                    t2 += (double)s2;
+                    t3 += (double)s3;
+                }
+                u[dv0] = t0;
+                u[dv0 + 1] = t1;
+                u[dv0 + 2] = t2;
+                u[dv0 + 3] = t3;
+            }
+            // Хвост Dv % 4 — короткая double-свёртка (её и так немного).
+            for (dv = dv0; dv < Dv; dv++) {
+                double t = 0.0;
+
+                for (dk = 0; dk < Dk; dk++)
+                    t += (double)base[(size_t)dk * (size_t)Dv + (size_t)dv]
+                       * krow[dk];
+                u[dv] = t;
+            }
+            for (dv = 0; dv < Dv; dv++) gamma[dv] = (double)vrow[dv] - alpha * u[dv];
+
+            // S_t = α·S + β·γ·k̂ᵀ (double, в f32 на каждом элементе) и сразу
+            // o[dv] += S_t[dk,dv]·q̂[dk] — по уже округлённому состоянию.
+            for (dv = 0; dv < Dv; dv++) o[dv] = 0.0;
+            for (dv0 = 0; dv0 + 4 <= Dv; dv0 += 4) {
+                double t0 = 0.0, t1 = 0.0, t2 = 0.0, t3 = 0.0;
+
+                for (dk0 = 0; dk0 < Dk; dk0 += GD_BLOCK) {
+                    int dk1 = dk0 + GD_BLOCK;
+                    float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+
+                    if (dk1 > Dk) dk1 = Dk;
+                    for (dk = dk0; dk < dk1; dk++) {
+                        float *row = (float *)base + (size_t)dk * (size_t)Dv
+                                   + (size_t)dv0;
+                        double bk = beta_head * krow[dk];
+                        float qv = (float)qrow[dk];
+                        float n0, n1, n2, n3;
+
+                        n0 = (float)(alpha * (double)row[0]
+                                     + bk * gamma[dv0]);
+                        n1 = (float)(alpha * (double)row[1]
+                                     + bk * gamma[dv0 + 1]);
+                        n2 = (float)(alpha * (double)row[2]
+                                     + bk * gamma[dv0 + 2]);
+                        n3 = (float)(alpha * (double)row[3]
+                                     + bk * gamma[dv0 + 3]);
+                        row[0] = n0;
+                        row[1] = n1;
+                        row[2] = n2;
+                        row[3] = n3;
+                        s0 += n0 * qv;
+                        s1 += n1 * qv;
+                        s2 += n2 * qv;
+                        s3 += n3 * qv;
+                    }
+                    t0 += (double)s0;
+                    t1 += (double)s1;
+                    t2 += (double)s2;
+                    t3 += (double)s3;
+                }
+                o[dv0] = t0;
+                o[dv0 + 1] = t1;
+                o[dv0 + 2] = t2;
+                o[dv0 + 3] = t3;
+            }
+            for (dv = dv0; dv < Dv; dv++) {
+                double t = 0.0;
+
+                for (dk = 0; dk < Dk; dk++) {
+                    size_t idx = (size_t)dk * (size_t)Dv + (size_t)dv;
+                    float sv = (float)(alpha * (double)base[idx]
+                                       + beta_head * krow[dk]
+                                         * gamma[dv]);
+
+                    ((float *)base)[idx] = sv;
+                    t += (double)sv * qrow[dk];
+                }
+                o[dv] = t;
+            }
+            {
+                double mean_square = 0.0, denominator;
+
+                for (dv = 0; dv < Dv; dv++)
+                    mean_square += o[dv] * o[dv];
+                mean_square /= (double)Dv;
+                denominator = mean_square + eps;
+                inverse = (denominator <= 0.0)
+                        ? 0.0 : 1.0 / sqrt(denominator);
+            }
+            for (dv = 0; dv < Dv; dv++)
+                a->y[(size_t)h * (size_t)Dv + dv] = (float)(
+                    o[dv] * inverse * (double)a->norm_w[dv]
+                    * vtm_gdelta_silu((double)a->z[(size_t)h * (size_t)Dv + dv]));
+        }
+    }
+    free(scratch);
+    return 0;
+}
+
 // Сообщить диспетчеру, какой бэкенд сейчас у машины: vtm_set_backend() может
 // сменить metal на simd/scalar уже после выбора из env, и GEMV kind 4/6/7 не
 // должны остаться на GPU. Зовётся из loader.c (одна строка) и из выбора.
