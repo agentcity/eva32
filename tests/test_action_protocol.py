@@ -244,8 +244,13 @@ class TestPluginActionsToSse(ActionServerCase):
             "audio.stop",
         ])
         self.assertEqual(actions[0]["value"], "Кино")
+        # Относительный URL плагина сервер разворачивает от Host запроса:
+        # приложение должно скачать запись с того же сервера.
         self.assertEqual(
-            actions[1]["url"], "/media/fairy-tales/audio/teremok.mp3"
+            actions[1]["url"],
+            "http://{}:{}/media/fairy-tales/audio/teremok.mp3".format(
+                HOST, self.port
+            ),
         )
         self.assertEqual(actions[1]["rate"], 0.9)
         self.assertNotIn("value", actions[2], "лишние поля не шлём")
@@ -261,6 +266,52 @@ class TestPluginActionsToSse(ActionServerCase):
         # Модель не звали: ответил плагин.
         self.assertEqual(self.adapter.calls, 0)
         self.assertEqual(self.ollama.calls, 0)
+
+    def test_absolute_url_is_not_changed(self) -> None:
+        self.plugins.reply = {
+            "text": "Включаю радио.",
+            "actions": [
+                {
+                    "kind": "audio.play",
+                    "url": "https://stream.example.com/live.mp3",
+                }
+            ],
+        }
+        with self.device_mode():
+            events = self.chat()
+        action = [event for event in events if event["type"] == "action"][0]
+        self.assertEqual(
+            action["url"], "https://stream.example.com/live.mp3"
+        )
+
+    def test_relative_url_uses_request_host(self) -> None:
+        payload = {
+            "question": "Сказка",
+            "use_system": False,
+            "sides": [
+                {"backend": "vtm", "model": "mock-vtm"},
+                {"backend": "none"},
+            ],
+        }
+        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        with self.device_mode():
+            status, _headers, raw = self.request(
+                "POST",
+                "/api/chat",
+                body=body,
+                headers={
+                    "Content-Type": "application/json",
+                    "Host": "eva.example:9000",
+                },
+            )
+        self.assertEqual(status, 200, raw.decode("utf-8", "replace"))
+        events, done = parse_sse(raw)
+        self.assertTrue(done)
+        action = [event for event in events if event["type"] == "action"][1]
+        self.assertEqual(
+            action["url"],
+            "http://eva.example:9000/media/fairy-tales/audio/teremok.mp3",
+        )
 
     def test_server_mode_keeps_old_behaviour(self) -> None:
         with self.server_mode():
@@ -551,6 +602,28 @@ class TestAudioState(ActionServerCase):
         )
         self.assertEqual(status, 200)
         self.assertEqual(json.loads(raw)["playing"], ["music"])
+
+
+class TestAudioStop(ActionServerCase):
+    """``POST /api/audio/stop``: в режиме устройства плагины не зовём."""
+
+    reply = "Выключила запись."
+
+    def test_device_mode_returns_empty_without_plugins(self) -> None:
+        with self.device_mode():
+            status, _headers, raw = self.post_json("/api/audio/stop", {})
+        self.assertEqual(status, 200, raw.decode("utf-8", "replace"))
+        self.assertEqual(json.loads(raw), {"stopped": []})
+        self.assertEqual(
+            self.plugins.questions, [], "плагины не должны получать «выключи»"
+        )
+
+    def test_server_mode_still_stops_plugins(self) -> None:
+        with self.server_mode():
+            status, _headers, raw = self.post_json("/api/audio/stop", {})
+        self.assertEqual(status, 200, raw.decode("utf-8", "replace"))
+        self.assertEqual(json.loads(raw), {"stopped": ["fairy-tales"]})
+        self.assertEqual(self.plugins.questions, ["выключи"])
 
 
 class TestRegistryRunAnswer(ActionServerCase):

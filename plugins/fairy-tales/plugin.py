@@ -42,16 +42,35 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Sequence
+from urllib.parse import quote
 
 from eva.plugins.context import PluginContext, PluginPermissionError
 from eva.ru_numbers import numbers_to_words
 
 __all__ = [
+    "DEVICE_AUDIO_ENV",
     "FairyTalesPlugin",
     "Tale",
     "answer",
+    "device_audio",
     "register",
 ]
+
+#: Режим ADR 0024: ``1`` — плагин не играет сам, а возвращает ``actions``.
+DEVICE_AUDIO_ENV = "EVA_DEVICE_AUDIO"
+
+
+def device_audio() -> bool:
+    """Звук играет на устройстве (``EVA_DEVICE_AUDIO=1``)?
+
+    Переменная читается на каждый вызов: режим можно переключить без
+    перезапуска сервера, а тесты — между ответами. В режиме 1 плагин не
+    запускает ``afplay`` и не трогает системную громкость через
+    ``osascript``; вместо этого он возвращает ``actions`` (ADR 0024,
+    задача 0242).
+    """
+    raw = os.environ.get(DEVICE_AUDIO_ENV, "").strip().lower()
+    return raw in ("1", "true", "yes", "on")
 
 #: Длина абзаца: сервер режет озвучку на куски по 600 символов, поэтому
 #: оставляем запас и не разрываем мысль на середине.
@@ -81,6 +100,8 @@ _IMAGE_SUFFIXES = frozenset({".jpg", ".jpeg", ".png", ".webp"})
 
 #: Готовые записи сказок (задача 0223): ``audio/<slug>.mp3|ogg``.
 AUDIO_DIR = "audio"
+#: Id плагина в URL медиа: ``/media/fairy-tales/audio/<файл>``.
+PLUGIN_ID = "fairy-tales"
 AUDIO_SUFFIXES = (".mp3", ".ogg", ".m4a", ".wav")
 #: Потолок файла записи: 3 МБ, чтобы плагин оставался лёгким.
 AUDIO_MAX_BYTES = 3_000_000
@@ -811,6 +832,12 @@ class FairyTalesPlugin:
         # Темп записи (задача 0231): 0.9 — детский режим. Живёт в объекте
         # плагина, поэтому «медленнее» действует и на следующую запись.
         self._audio_rate = DEFAULT_RATE
+        # Режим устройства (ADR 0024, задача 0242): что мы отдали приложению.
+        # ``_device_playing`` — наше намерение (источник правды всё равно
+        # устройство), ``_device_url`` — URL текущей записи для смены темпа
+        # через ``audio.stop`` + новый ``audio.play``.
+        self._device_playing = False
+        self._device_url: str | None = None
         # Позиция в записи: смещение (сек) на момент запуска процесса плюс
         # прошедшее время × темп. По ней продолжаем с того же места, когда
         # темп меняют во время игры. ``_audio_path`` — исходный файл,
@@ -1051,23 +1078,51 @@ class FairyTalesPlugin:
         except (OSError, subprocess.SubprocessError):
             return False
 
-    def _answer_volume(self, text: str) -> str | None:
-        """«Громче/тише/громкость 70/выключи звук» — управление звуком Mac."""
+    def _answer_volume(self, text: str) -> str | dict[str, object] | None:
+        """«Громче/тише/громкость 70/выключи звук» — управление звуком Mac.
+
+        В режиме устройства системную громкость меняет приложение, поэтому
+        плагин не зовёт ``osascript``, а отдаёт ``audio.volume``: число или
+        направление ``up``/``down``.
+        """
+        device = device_audio()
         if _MUTE_RE.search(text):
+            if device:
+                return {
+                    "text": "Выключила звук. Скажи «громче», чтобы вернуть.",
+                    "actions": [{"kind": "audio.volume", "value": 0}],
+                }
             if self._set_system_volume(0):
                 return "Выключила звук. Скажи «громче», чтобы вернуть."
             return None
         hit = _VOLUME_RE.search(text)
         if hit is not None:
             target = int(hit.group(1) or hit.group(2))
+            value = max(0, min(100, target))
+            if device:
+                return {
+                    "text": f"Громкость — {value} процентов.",
+                    "actions": [{"kind": "audio.volume", "value": value}],
+                }
             if self._set_system_volume(target):
                 return f"Громкость — {max(0, min(100, target))} процентов."
             return None
         if _LOUDER_RE.search(text) or _QUIETER_RE.search(text):
+            up = bool(_LOUDER_RE.search(text))
+            if device:
+                return {
+                    "text": "Сделала громче." if up else "Сделала тише.",
+                    "actions": [
+                        {
+                            "kind": "audio.volume",
+                            "value": "up" if up else "down",
+                        }
+                    ],
+                }
             current = self._system_volume()
             if current is None:
                 return None
-            step = 15 if _LOUDER_RE.search(text) else -15
+            step = 15 if up else -15
             target = max(0, min(100, current + step))
             if self._set_system_volume(target):
                 return f"Громкость — {target} процентов."
@@ -1205,7 +1260,13 @@ class FairyTalesPlugin:
         return Path(__file__).resolve().parent
 
     def audio_active(self) -> bool:
-        """Играет ли запись сказки сейчас (микрофон должен молчать)."""
+        """Играет ли запись сказки сейчас (микрофон должен молчать).
+
+        В режиме устройства (``EVA_DEVICE_AUDIO=1``) — всегда ``False``:
+        источник правды приложение, оно шлёт ``POST /api/audio/state``.
+        """
+        if device_audio():
+            return False
         process = self._audio_process
         if process is None:
             return False
@@ -1273,7 +1334,38 @@ class FairyTalesPlugin:
         path = self._audio_file(ctx, tale)
         if path is None:
             return self._no_recording(tale)
+        if device_audio():
+            return self._device_play(path, tale)
         return self._play_audio(ctx, path, tale)
+
+    def _device_play(
+        self, path: Path, tale: Tale
+    ) -> dict[str, object]:
+        """Намерение включить запись: URL отдаст сервер, играет устройство.
+
+        Ни ``afplay``, ни проверки системной громкости здесь нет: плагин
+        только помнит, что запись запущена, и какой URL у неё, чтобы «медленнее»
+        могло перезапустить её действиями ``audio.stop`` + ``audio.play``.
+        """
+        url = "/media/{}/{}/{}".format(
+            PLUGIN_ID, AUDIO_DIR, quote(path.name, safe="")
+        )
+        with self._audio_lock:
+            self._audio_path = path
+            self._audio_slug = tale.slug
+            self._audio_offset = 0.0
+            self._audio_started_at = None
+            self._device_playing = True
+            self._device_url = url
+            self._audio_stopped_at = None
+            rate = self._audio_rate
+        return {
+            "text": f"Включаю запись «{tale.title}».",
+            "silent": True,
+            "actions": [
+                {"kind": "audio.play", "url": url, "rate": rate}
+            ],
+        }
 
     def _default_audio_tale(
         self, ctx: PluginContext | None, tales: Sequence[Tale]
@@ -1401,9 +1493,15 @@ class FairyTalesPlugin:
             return True
         if not _AUDIO_STOP_BARE_RE.match(text):
             return False
+        if device_audio():
+            # В режиме устройства локального процесса нет: «выключи» — наша
+            # команда, только если мы сами отдали приложению запись.
+            return self._device_playing or self._recently_stopped()
         return self._audio_active() or self._recently_stopped()
 
-    def _audio_stop_answer(self, text: str) -> str | None:
+    def _audio_stop_answer(self, text: str) -> str | dict[str, object] | None:
+        if device_audio():
+            return self._device_stop_answer(text)
         stopped = self._stop_audio()
         if stopped:
             return "Выключила запись."
@@ -1411,6 +1509,36 @@ class FairyTalesPlugin:
             return "Выключила запись."
         if _AUDIO_STOP_RE.match(text):
             return "Запись сейчас не играет."
+        return None
+
+    def _device_stop_answer(
+        self, text: str
+    ) -> str | dict[str, object] | None:
+        """«Выключи» в режиме устройства: намерение ``audio.stop``.
+
+        Явная команда («выключи запись», «стоп сказку») отдаёт действие даже
+        без нашего флага: приложение само знает, играет ли оно. Голое
+        «выключи» перехватываем, только если мы отдавали запись, — иначе оно
+        должно дойти до музыки.
+        """
+        with self._audio_lock:
+            playing = self._device_playing
+            if playing:
+                self._device_playing = False
+                self._device_url = None
+                self._audio_path = None
+                self._audio_slug = None
+                self._audio_offset = 0.0
+                self._audio_started_at = None
+                self._audio_stopped_at = time.monotonic()
+        if playing or _AUDIO_STOP_RE.match(text):
+            return {
+                "text": "Выключила запись.",
+                "silent": True,
+                "actions": [{"kind": "audio.stop"}],
+            }
+        if self._recently_stopped():
+            return "Выключила запись."
         return None
 
     def _stop_audio(self) -> bool:
@@ -1497,8 +1625,10 @@ class FairyTalesPlugin:
         kind = self._pace_kind(text)
         if kind is None:
             return None
-        playing = self._audio_active()
-        if not playing and not self._recently_stopped():
+        device = device_audio()
+        playing = self._device_playing if device else self._audio_active()
+        recently = self._recently_stopped()
+        if not playing and not recently:
             # Вне игры «медленно» бывает наречием: «расскажи медленно сказку»
             # — это просьба сказки, а «включи музыку быстрее» — зона music.
             # Команду темпа принимаем, только если это явно про темп/чтение.
@@ -1526,6 +1656,29 @@ class FairyTalesPlugin:
             if playing:
                 return {"text": answer, "silent": True}
             return answer
+        if device:
+            with self._audio_lock:
+                self._audio_rate = target
+                url = self._device_url
+            if not playing or url is None:
+                return (
+                    f"Хорошо, буду читать на {_percent(target)} процентах скорости."
+                )
+            # afplay на устройстве не умеет менять темп на ходу: останавливаем
+            # запись и запускаем её же с новым rate. Приложение исполнит два
+            # действия по порядку.
+            return {
+                "text": f"Читаю на {_percent(target)} процентах скорости.",
+                "silent": True,
+                "actions": [
+                    {"kind": "audio.stop"},
+                    {
+                        "kind": "audio.play",
+                        "url": url,
+                        "rate": target,
+                    },
+                ],
+            }
         if not playing:
             with self._audio_lock:
                 self._audio_rate = target

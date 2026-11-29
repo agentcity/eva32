@@ -2317,6 +2317,27 @@ def device_audio_enabled() -> bool:
     return raw in ("1", "true", "yes", "on")
 
 
+def _absolute_action_url(url: str, base_url: str = "") -> str:
+    """Сделать ``url`` действия абсолютным от адреса запроса (ADR 0024/0242).
+
+    Приложение скачивает запись по URL из SSE и не знает, с какого хоста его
+    открыли, поэтому относительный ``/media/...`` разворачиваем в
+    ``http://<Host>/media/...``. Уже абсолютный ``http(s)`` не трогаем:
+    плагин вправе отдать внешний поток (радио).
+    """
+    value = str(url or "").strip()
+    if not value:
+        return value
+    if value.startswith(("http://", "https://")):
+        return value
+    base = str(base_url or "").strip().rstrip("/")
+    if not base:
+        return value
+    if value.startswith("/"):
+        return base + value
+    return base + "/" + value
+
+
 class _ActionIds:
     """Идентификаторы действий одного ответа: счётчик на сторону.
 
@@ -2385,13 +2406,19 @@ def _coerce_action(item: Any) -> dict[str, Any] | None:
 
 
 def _action_events(
-    reply: Mapping[str, Any], side: int, *, device: bool
+    reply: Mapping[str, Any],
+    side: int,
+    *,
+    device: bool,
+    base_url: str = "",
 ) -> list[dict[str, Any]]:
     """Превратить ``actions`` ответа плагина в SSE-события.
 
     В режиме ``EVA_DEVICE_AUDIO=0`` действий не шлём: плагин играет сам, как
     раньше, а событие ``action`` приложению не нужно (ADR 0024). В режиме
     устройства — по одному событию на действие, в порядке ответа плагина.
+    ``base_url`` (``http://<Host>``) разворачивает относительный ``url``
+    записи: приложение должно скачать её с того же сервера.
     """
     raw_actions = reply.get("actions") or []
     if not raw_actions:
@@ -2435,7 +2462,11 @@ def _action_events(
         }
         for key in ("value", "url", "rate"):
             if key in action:
-                event[key] = action[key]
+                event[key] = (
+                    _absolute_action_url(str(action[key]), base_url)
+                    if key == "url"
+                    else action[key]
+                )
         events.append(event)
     return events
 
@@ -2623,6 +2654,7 @@ def _run_side(
     server: Any = None,
     prompt_text: str = "",
     facts: Sequence[str] = (),
+    base_url: str = "",
 ) -> None:
     """Сгенерировать одну колонку и сложить события в очередь.
 
@@ -2704,7 +2736,10 @@ def _run_side(
     )
     if plugin_reply is not None:
         for action_event in _action_events(
-            plugin_reply, index, device=device_audio_enabled()
+            plugin_reply,
+            index,
+            device=device_audio_enabled(),
+            base_url=base_url,
         ):
             events.put(action_event)
         original = plugin_reply["text"]
@@ -5336,7 +5371,11 @@ class ChatRequestHandler(BaseHTTPRequestHandler):
                     messages = with_fact(messages, fact)
                 side_messages.append(messages)
             self._stream_sides(
-                sides, side_messages, max_tokens, facts=fact_lines
+                sides,
+                side_messages,
+                max_tokens,
+                facts=fact_lines,
+                base_url=self._request_base_url(),
             )
         except ClientError as exc:
             self._send_json(
@@ -5785,6 +5824,15 @@ class ChatRequestHandler(BaseHTTPRequestHandler):
         генерации. Приложение зовёт этот эндпоинт по «Стоп, Ева» (0219/0223):
         плагины получают ту же команду, что и голосом — «выключи».
         """
+        if device_audio_enabled():
+            # ADR 0024/0242: в режиме устройства звук гасит само приложение.
+            # Плагины не зовём — у них нет локального процесса, а ответ 200 с
+            # пустым списком нужен, чтобы «Стоп, Ева» не ломалось.
+            logger.info(
+                "аудио: остановка на устройстве (EVA_DEVICE_AUDIO=1), плагины не зову"
+            )
+            self._send_json(200, {"stopped": []})
+            return
         stopped: list[str] = []
         try:
             for binding in self.server.plugins.answers():
@@ -5996,6 +6044,23 @@ class ChatRequestHandler(BaseHTTPRequestHandler):
                 return False
         return True
 
+    def _request_base_url(self) -> str:
+        """Адрес, с которого пришёл запрос: ``http://<Host>``.
+
+        Нужен для ``action.url``: приложение скачивает запись и не знает, по
+        какому хосту его открыли (localhost, IP в сети, домен в облаке).
+        Берём ``Host`` запроса, а если его нет — адрес сокета сервера.
+        """
+        host = str(self.headers.get("Host") or "").strip()
+        if not host or any(char in host for char in "\r\n\t \"'<>"):
+            address = self.server.server_address
+            host = "{}:{}".format(address[0], address[1])
+        proto = str(self.headers.get("X-Forwarded-Proto") or "http")
+        proto = proto.split(",")[0].strip().lower()
+        if proto not in ("http", "https"):
+            proto = "http"
+        return "{}://{}".format(proto, host)
+
     def _stream_sides(
         self,
         sides: Sequence[Mapping[str, Any]],
@@ -6003,6 +6068,7 @@ class ChatRequestHandler(BaseHTTPRequestHandler):
         max_tokens: int,
         *,
         facts: Sequence[str] = (),
+        base_url: str = "",
     ) -> None:
         """Отдать обе колонки в SSE и дописать их ответы в историю.
 
@@ -6050,6 +6116,7 @@ class ChatRequestHandler(BaseHTTPRequestHandler):
                     self.server,
                     _prompt_text(messages),
                     tuple(facts),
+                    base_url,
                 ),
                 name="chat-side-{}".format(index),
                 daemon=True,

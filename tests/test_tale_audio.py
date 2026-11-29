@@ -23,6 +23,7 @@ from __future__ import annotations
 import http.client
 import importlib.util
 import json
+import os
 import random
 import re
 import signal
@@ -485,6 +486,171 @@ class TestAudioPace(AudioCase):
         self.assertIn("Слушай сказку", text)
         self.assertNotIn("скорости", text)
         self.assertEqual(fresh.audio_rate, fairy.DEFAULT_RATE)
+
+
+class TestDeviceAudioMode(AudioCase):
+    """Режим ``EVA_DEVICE_AUDIO=1`` (ADR 0024, задача 0242): только действия."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        patcher = mock.patch.dict(
+            os.environ, {"EVA_DEVICE_AUDIO": "1"}, clear=False
+        )
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def device_answer(self, phrase: str):
+        popen = mock.Mock()
+        run = mock.Mock()
+        volume = mock.Mock()
+        set_volume = mock.Mock()
+        with mock.patch.object(fairy.subprocess, "Popen", popen), \
+                mock.patch.object(fairy.subprocess, "run", run), \
+                mock.patch.object(
+                    fairy.FairyTalesPlugin, "_system_volume", volume
+                ), \
+                mock.patch.object(
+                    fairy.FairyTalesPlugin, "_set_system_volume", set_volume
+                ):
+            result = self.plugin.answer(self.ctx, phrase)
+        popen.assert_not_called()
+        run.assert_not_called()
+        volume.assert_not_called()
+        set_volume.assert_not_called()
+        return result
+
+    def test_recording_is_an_action_with_relative_url_and_rate(self) -> None:
+        result = self.device_answer("Включи запись сказки про теремок")
+        self.assertEqual(
+            result,
+            {
+                "text": "Включаю запись «Теремок».",
+                "silent": True,
+                "actions": [
+                    {
+                        "kind": "audio.play",
+                        "url": "/media/fairy-tales/audio/teremok.mp3",
+                        "rate": 0.9,
+                    }
+                ],
+            },
+        )
+
+    def test_named_recording_uses_its_slug(self) -> None:
+        result = self.device_answer("Включи запись сказки про бабу-ягу")
+        assert isinstance(result, dict)
+        actions = result["actions"]
+        assert isinstance(actions, list)
+        self.assertEqual(
+            actions[0]["url"],
+            "/media/fairy-tales/audio/baba-yaga.mp3",
+        )
+
+    def test_stop_is_audio_stop(self) -> None:
+        self.device_answer("Включи запись сказки про теремок")
+        result = self.device_answer("Выключи")
+        self.assertEqual(
+            result,
+            {
+                "text": "Выключила запись.",
+                "silent": True,
+                "actions": [{"kind": "audio.stop"}],
+            },
+        )
+        # Вторая колонка получает тот же ответ, но без второго действия.
+        self.assertEqual(self.device_answer("Выключи"), "Выключила запись.")
+
+    def test_explicit_stop_is_an_action_even_without_flag(self) -> None:
+        self.assertEqual(
+            self.device_answer("Стоп сказку"),
+            {
+                "text": "Выключила запись.",
+                "silent": True,
+                "actions": [{"kind": "audio.stop"}],
+            },
+        )
+
+    def test_slower_while_playing_is_stop_plus_new_play(self) -> None:
+        self.device_answer("Включи запись сказки про теремок")
+        result = self.device_answer("Медленнее")
+        self.assertEqual(
+            result,
+            {
+                "text": "Читаю на 85 процентах скорости.",
+                "silent": True,
+                "actions": [
+                    {"kind": "audio.stop"},
+                    {
+                        "kind": "audio.play",
+                        "url": "/media/fairy-tales/audio/teremok.mp3",
+                        "rate": 0.85,
+                    },
+                ],
+            },
+        )
+        self.assertEqual(self.plugin.audio_rate, 0.85)
+
+    def test_tempo_without_playback_is_remembered(self) -> None:
+        result = self.device_answer("Читай медленнее")
+        self.assertIsInstance(result, str)
+        assert isinstance(result, str)
+        self.assertIn("85 процентах", result)
+        self.assertEqual(self.plugin.audio_rate, 0.85)
+        started = self.device_answer("Включи запись сказки про бабу-ягу")
+        assert isinstance(started, dict)
+        actions = started["actions"]
+        assert isinstance(actions, list)
+        self.assertEqual(actions[0]["rate"], 0.85)
+
+    def test_volume_is_audio_volume(self) -> None:
+        cases = {
+            "громче": ("Сделала громче.", "up"),
+            "тише": ("Сделала тише.", "down"),
+            "громкость 70": ("Громкость — 70 процентов.", 70),
+            "выключи звук": (
+                "Выключила звук. Скажи «громче», чтобы вернуть.",
+                0,
+            ),
+        }
+        for phrase, (text, value) in cases.items():
+            with self.subTest(phrase=phrase):
+                self.assertEqual(
+                    self.device_answer(phrase),
+                    {
+                        "text": text,
+                        "actions": [{"kind": "audio.volume", "value": value}],
+                    },
+                )
+
+    def test_audio_active_is_false(self) -> None:
+        self.device_answer("Включи запись сказки про теремок")
+        self.assertFalse(self.plugin.audio_active())
+        self.plugin._audio_process = FakeProcess()
+        self.assertFalse(self.plugin.audio_active())
+
+    def test_tale_text_and_images_are_unchanged(self) -> None:
+        result = self.device_answer("Расскажи сказку про репку")
+        if isinstance(result, dict):
+            self.assertNotIn("actions", result)
+            self.assertIn("Слушай сказку", str(result.get("text")))
+        else:
+            self.assertIsInstance(result, str)
+            self.assertIn("Слушай сказку", result)
+
+    def test_tale_without_recording_is_honest(self) -> None:
+        result = self.device_answer("Включи запись сказки про колобка")
+        self.assertIsInstance(result, str)
+        assert isinstance(result, str)
+        self.assertIn("могу рассказать сама", result)
+
+    def test_server_mode_still_calls_afplay(self) -> None:
+        with mock.patch.dict(
+            os.environ, {"EVA_DEVICE_AUDIO": "0"}, clear=False
+        ):
+            result, popen, _ = self.start("Включи запись сказки про теремок")
+        self.assertIsInstance(result, dict)
+        popen.assert_called_once()
+        self.assertEqual(popen_argv(popen)[:3], [fairy.AFPLAY, "-r", "0.9"])
 
 
 class TestTrimAudio(unittest.TestCase):

@@ -19,6 +19,7 @@
 
 from __future__ import annotations
 
+import os
 import re
 import signal
 import subprocess
@@ -29,17 +30,34 @@ from eva.plugins.context import PluginContext
 
 __all__ = [
     "DEFAULT_TIMEOUT",
+    "DEVICE_AUDIO_ENV",
     "MusicPlugin",
     "MusicUnavailable",
     "answer",
+    "device_audio",
     "register",
 ]
 
 #: Сколько ждать AppleScript: дольше чат ждать музыкальную команду не должен.
 DEFAULT_TIMEOUT = 5.0
 
+#: Режим ADR 0024: ``1`` — плагин не играет сам, а возвращает ``actions``.
+DEVICE_AUDIO_ENV = "EVA_DEVICE_AUDIO"
+
 OSASCRIPT = "/usr/bin/osascript"
 AFPLAY = "/usr/bin/afplay"
+
+
+def device_audio() -> bool:
+    """Звук играет на устройстве (``EVA_DEVICE_AUDIO=1``)?
+
+    Переменная читается **на каждый вызов**: сервер можно перевести в режим
+    устройства без перезапуска, а тесты — переключить режим между ответами.
+    В режиме 1 плагин не зовёт ``osascript``/``afplay``, а возвращает
+    намерения ``actions`` (ADR 0024, задача 0242).
+    """
+    raw = os.environ.get(DEVICE_AUDIO_ENV, "").strip().lower()
+    return raw in ("1", "true", "yes", "on")
 
 
 #: Публичные прямые потоки без ключей и плейлистов. Проверяются afplay'ем.
@@ -493,6 +511,11 @@ class MusicPlugin:
             return None
         kind, value = intent
 
+        # ADR 0024/0242: в режиме устройства плагин только решает, что делать,
+        # и отдаёт намерение. Ни osascript, ни afplay не зовутся.
+        if device_audio():
+            return self._device_answer(ctx, kind, value)
+
         if kind == "radio":
             return self._start_radio(ctx, value)
         if kind == "now":
@@ -556,6 +579,88 @@ class MusicPlugin:
                         )
                 return answer
             return self._search(ctx, value)
+        return None
+
+    # -- режим устройства (ADR 0024, задача 0242) ---------------------------
+
+    def _device_answer(
+        self, ctx: PluginContext, kind: str, value: str
+    ) -> str | dict[str, object] | None:
+        """Намерение вместо исполнения: сервер отдаст ``action`` приложению.
+
+        Тексты те же, что и в режиме 0, но вместо AppleScript/afplay — словарь
+        ``{"text", "actions"}``. Состояние Music.app здесь неизвестно (источник
+        правды — устройство), поэтому «что играет» отвечает честно, без
+        действия, а поиск отдаёт название запроса, не выдумывая найденный трек.
+        """
+        if kind == "radio":
+            station = self._find_station(ctx, value)
+            if station is None:
+                names = ", ".join(item.name for item in _RADIO_STATIONS)
+                return f"Такой радиостанции у меня нет — есть {names}."
+            return {
+                "text": f"Включаю радио {station.name}.",
+                "actions": [{"kind": "audio.play", "url": station.url}],
+            }
+        if kind == "now":
+            # Приложение знает, что играет; сервер — нет. Врать не будем.
+            return "Не знаю, что играет — управление на устройстве."
+        if kind == "play":
+            return {
+                "text": "Включаю музыку.",
+                "actions": [{"kind": "music.play"}],
+            }
+        if kind == "search":
+            label = _display(value)
+            return {
+                "text": f"Включаю {label}.",
+                "actions": [{"kind": "music.play", "value": label}],
+            }
+        if kind == "pause":
+            return {
+                "text": "Пауза.",
+                "actions": [{"kind": "music.pause"}],
+            }
+        if kind == "resume":
+            return {
+                "text": "Продолжаю.",
+                "actions": [{"kind": "music.play"}],
+            }
+        if kind == "next":
+            return {
+                "text": "Следующая.",
+                "actions": [{"kind": "music.next"}],
+            }
+        if kind == "prev":
+            return {
+                "text": "Предыдущая.",
+                "actions": [{"kind": "music.prev"}],
+            }
+        if kind == "stop":
+            return {
+                "text": "Выключила музыку.",
+                "actions": [{"kind": "music.stop"}],
+            }
+        if kind in ("louder", "quieter"):
+            up = kind == "louder"
+            return {
+                "text": "Сделала громче." if up else "Сделала тише.",
+                "actions": [
+                    {"kind": "music.volume", "value": "up" if up else "down"}
+                ],
+            }
+        if kind == "mute":
+            return {
+                "text": "Звук выключен.",
+                "actions": [{"kind": "music.volume", "value": 0}],
+            }
+        if kind == "unmute":
+            # Прежнего значения громкости сервер не знает: как и раньше в
+            # режиме 0, возвращаем слышимые 50 %.
+            return {
+                "text": "Звук включён.",
+                "actions": [{"kind": "music.volume", "value": 50}],
+            }
         return None
 
     # -- Music.app -----------------------------------------------------------
@@ -747,6 +852,10 @@ class MusicPlugin:
         пользователя (жалоба: «считывает слова из музыки»). Приложение
         опрашивает это состояние и глушит ожидание/ follow-up.
         """
+        if device_audio():
+            # ADR 0024: источник правды — устройство (``/api/audio/state``).
+            # Сервер не должен думать, что играет, по своему процессу.
+            return False
         if self._radio_active():
             return True
         # Music.app: прав на чтение состояния может не быть (TCC), поэтому

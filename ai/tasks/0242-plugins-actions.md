@@ -47,11 +47,98 @@ ADR 0024. Сервер умеет `action` (0239), приложение умее
    вызывался. Повторить с `=0`: сервер играет сам, как раньше.
 
 ## Критерии приёмки
-- [ ] режим 1: музыка и записи — действиями, сервер звук не трогает
-- [ ] режим 0: поведение и все прежние тесты не изменились
-- [ ] URL в action абсолютный
-- [ ] полный набор зелёный, живая проверка обоих режимов
+- [x] режим 1: музыка и записи — действиями, сервер звук не трогает
+- [x] режим 0: поведение и все прежние тесты не изменились
+- [x] URL в action абсолютный
+- [x] полный набор зелёный, живая проверка обоих режимов
 
 ## Отчёт исполнителя
 
-_Заполняется по завершении._
+Сделано 2026-11-29.
+
+### Режимы
+
+`device_audio()` — в каждом плагине (`plugins/music/plugin.py`,
+`plugins/fairy-tales/plugin.py`), читает `EVA_DEVICE_AUDIO` на каждый вызов
+(`1/true/yes/on`). В режиме 1 плагины **не зовут** `osascript`, `afplay`,
+`afconvert` и не читают/не меняют системный звук: только возвращают
+`{"text", "actions"}`, которые сервер 0239 превращает в SSE-события. В режиме
+0 — прежний код без изменений.
+
+### music (режим 1)
+
+| Фраза | Ответ | Действие |
+|---|---|---|
+| «включи музыку» | «Включаю музыку.» | `music.play` |
+| «включи Кино» | «Включаю Кино.» | `music.play`, `value: "Кино"` |
+| «пауза» / «продолжи» | «Пауза.» / «Продолжаю.» | `music.pause` / `music.play` |
+| «следующая» / «предыдущая» | «Следующая.» / «Предыдущая.» | `music.next` / `music.prev` |
+| «выключи музыку» | «Выключила музыку.» | `music.stop` |
+| «громче» / «тише» | «Сделала громче.» / «Сделала тише.» | `music.volume`, `up`/`down` |
+| «заглуши» / «включи звук» | «Звук выключен.» / «Звук включён.» | `music.volume`, `0`/`50` |
+| «включи радио дфм» | «Включаю радио DFM.» | `audio.play` с URL станции |
+| «что играет» | «Не знаю, что играет — управление на устройстве.» | без действия |
+
+`audio_active()` в режиме 1 возвращает `False` (источник правды —
+устройство). Громкость `unmute` отдаёт 50, как прежний AppleScript: прежнее
+значение сервер не знает.
+
+### fairy-tales (режим 1)
+
+- «включи запись сказки про теремок» →
+  `{"text":"Включаю запись «Теремок».","silent":true,"actions":[{"kind":"audio.play","url":"/media/fairy-tales/audio/teremok.mp3","rate":0.9}]}`.
+- «выключи» → `{"text":"Выключила запись.","silent":true,"actions":[{"kind":"audio.stop"}]}`;
+  вторая колонка получает тот же текст без второго действия.
+- темп: без игры запоминается `rate` следующей записи; во время игры —
+  `audio.stop` + новый `audio.play` с новым `rate` (0.75…1.15).
+- громкость → `audio.volume` (`up`/`down`/число/0).
+- текст сказки и картинки не менялись; `audio_active()` → `False`.
+
+### Сервер
+
+- Относительный `action.url` разворачивается от `Host` запроса:
+  `/media/fairy-tales/audio/teremok.mp3` → `http://127.0.0.1:<порт>/media/...`
+  (учитывается `X-Forwarded-Proto`); абсолютный `http(s)` не меняется.
+  `base_url` прокинут `do_POST` → `_stream_sides` → `_run_side` →
+  `_action_events`.
+- `/api/audio/stop` в режиме 1: `200 {"stopped":[]}`, плагины не зовутся.
+  В режиме 0 — прежний обход плагинов с «выключи».
+
+### Тесты
+
+- `tests/test_music_control.py`: `device_audio()` читает env каждый раз;
+  режим 1 — play/search/pause/resume/next/prev/stop/volume/mute/radio/now,
+  `osascript` и `afplay` не зовутся; режим 0 по-прежнему зовёт `osascript`.
+- `tests/test_tale_audio.py`: режим 1 — запись с относительным URL и rate,
+  стоп, темп (в игре и без), громкость, `audio_active() == False`, текст и
+  картинки без изменений; `Popen`/`run`/громкость не зовутся; режим 0
+  запускает `afplay`.
+- `tests/test_action_protocol.py`: относительный URL от `Host` (в т.ч.
+  подменённый `Host: eva.example:9000`), абсолютный URL не меняется,
+  `/api/audio/stop` в режимах 1 и 0.
+- `python3 -m unittest discover -s tests -q` — **3024 теста, OK (74 skip)**.
+- `tools/check_docs_dates.py`, `tools/check_commands_doc.py` — OK.
+
+### Живая проверка
+
+Сервер `tools/chat_server.py --port 8797` с `EVA_DEVICE_AUDIO=1`:
+
+- «включи запись сказки про теремок» → SSE
+  `{"type":"action","kind":"audio.play","url":"http://127.0.0.1:8797/media/fairy-tales/audio/teremok.mp3","rate":0.9}`,
+  затем delta «Включаю запись «Теремок».»; `pgrep afplay` пуст.
+- «включи музыку» → `{"kind":"music.play"}`; `pgrep osascript` и `pgrep
+  afplay` пусты.
+- `POST /api/audio/stop` → `200 {"stopped":[]}`; `/api/audio/active` →
+  `active:false, source:server`.
+
+Затем `EVA_DEVICE_AUDIO=0` (порт 8798): «включи запись сказки про теремок» →
+только `delta`/`done`, события `action` нет, `afplay` на сервере запущен
+(процесс найден и погашен после проверки) — прежнее поведение.
+
+### Границы
+
+Тронуты только `plugins/music/plugin.py`, `plugins/fairy-tales/plugin.py`,
+`tools/chat_server.py` (URL и stop), три теста, `docs/plugins.md`,
+`docs/commands.md`. `apps/eva/*`, `eva/*`, `src/vtm/*` не менялись; pip, сеть
+(кроме localhost) и git-коммиты не использовались.
+

@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import os
 import signal
 import sys
 import tempfile
@@ -497,6 +498,153 @@ class TestRadio(MusicCase):
         self.assertEqual(result, "Включаю радио DFM.")
         self.assertTrue(first.terminated)
         self.assertIs(self.plugin._radio, second)
+
+
+# --------------------------------------------------------------------------- #
+# Режим устройства (ADR 0024, задача 0242)
+# --------------------------------------------------------------------------- #
+
+
+class TestDeviceAudioHelper(unittest.TestCase):
+    """``device_audio()`` читает переменную на каждый вызов, а не при импорте."""
+
+    def test_reads_env_each_call(self) -> None:
+        cases = {
+            "1": True,
+            "true": True,
+            "YES": True,
+            "on": True,
+            "0": False,
+            "": False,
+            "off": False,
+            "нет": False,
+        }
+        for value, expected in cases.items():
+            with self.subTest(value=value):
+                with mock.patch.dict(
+                    os.environ, {"EVA_DEVICE_AUDIO": value}, clear=False
+                ):
+                    self.assertIs(MUSIC.device_audio(), expected)
+
+    def test_default_is_server_mode(self) -> None:
+        env = dict(os.environ)
+        env.pop("EVA_DEVICE_AUDIO", None)
+        with mock.patch.dict(os.environ, env, clear=True):
+            self.assertFalse(MUSIC.device_audio())
+
+
+class TestDeviceAudioMode(MusicCase):
+    """В режиме 1 музыка — только намерения: osascript/afplay не зовутся."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        patcher = mock.patch.dict(
+            os.environ, {"EVA_DEVICE_AUDIO": "1"}, clear=False
+        )
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def device_answer(self, phrase: str):
+        runner = mock.Mock()
+        popen = mock.Mock()
+        with mock.patch.object(MUSIC.subprocess, "run", runner), \
+                mock.patch.object(MUSIC.subprocess, "Popen", popen):
+            result = self.plugin.answer(self.ctx, phrase)
+        runner.assert_not_called()
+        popen.assert_not_called()
+        return result
+
+    def test_play_is_an_action(self) -> None:
+        self.assertEqual(
+            self.device_answer("включи музыку"),
+            {
+                "text": "Включаю музыку.",
+                "actions": [{"kind": "music.play"}],
+            },
+        )
+
+    def test_search_is_an_action_with_value(self) -> None:
+        self.assertEqual(
+            self.device_answer("включи Кино"),
+            {
+                "text": "Включаю Кино.",
+                "actions": [{"kind": "music.play", "value": "Кино"}],
+            },
+        )
+
+    def test_transport_commands_map_to_kinds(self) -> None:
+        cases = {
+            "пауза": ("Пауза.", "music.pause"),
+            "продолжи": ("Продолжаю.", "music.play"),
+            "следующая": ("Следующая.", "music.next"),
+            "предыдущая": ("Предыдущая.", "music.prev"),
+            "выключи музыку": ("Выключила музыку.", "music.stop"),
+        }
+        for phrase, (text, kind) in cases.items():
+            with self.subTest(phrase=phrase):
+                self.assertEqual(
+                    self.device_answer(phrase),
+                    {"text": text, "actions": [{"kind": kind}]},
+                )
+
+    def test_volume_is_music_volume_action(self) -> None:
+        cases = {
+            "громче": ("Сделала громче.", "up"),
+            "тише": ("Сделала тише.", "down"),
+            "заглуши": ("Звук выключен.", 0),
+            "включи звук": ("Звук включён.", 50),
+        }
+        for phrase, (text, value) in cases.items():
+            with self.subTest(phrase=phrase):
+                self.assertEqual(
+                    self.device_answer(phrase),
+                    {
+                        "text": text,
+                        "actions": [
+                            {"kind": "music.volume", "value": value}
+                        ],
+                    },
+                )
+
+    def test_radio_is_audio_play_with_station_url(self) -> None:
+        result = self.device_answer("включи радио дфм")
+        self.assertIsInstance(result, dict)
+        assert isinstance(result, dict)
+        self.assertEqual(result["text"], "Включаю радио DFM.")
+        actions = result["actions"]
+        assert isinstance(actions, list)
+        self.assertEqual(actions[0]["kind"], "audio.play")
+        self.assertIn("dfm96.aacp", actions[0]["url"])
+        self.assertTrue(actions[0]["url"].startswith("https://"))
+
+    def test_unknown_station_is_honest_without_action(self) -> None:
+        result = self.device_answer("включи радио юность")
+        self.assertIsInstance(result, str)
+        assert isinstance(result, str)
+        self.assertIn("Такой радиостанции у меня нет", result)
+
+    def test_now_playing_is_honest(self) -> None:
+        result = self.device_answer("что играет")
+        self.assertIsInstance(result, str)
+        assert isinstance(result, str)
+        self.assertIn("Не знаю, что играет", result)
+        self.assertIn("устройстве", result)
+
+    def test_audio_active_is_false(self) -> None:
+        self.plugin._music_playing = True
+        self.plugin._radio = FakeProcess()
+        self.assertFalse(self.plugin.audio_active())
+        self.assertFalse(MUSIC.MusicPlugin().audio_active())
+
+    def test_server_mode_still_calls_osascript(self) -> None:
+        with mock.patch.dict(
+            os.environ, {"EVA_DEVICE_AUDIO": "0"}, clear=False
+        ):
+            runner = mock.Mock(return_value=Completed())
+            with mock.patch.object(MUSIC.subprocess, "run", runner):
+                result = self.plugin.answer(self.ctx, "пауза")
+        self.assertEqual(result, "Пауза.")
+        runner.assert_called_once()
 
 
 # --------------------------------------------------------------------------- #
